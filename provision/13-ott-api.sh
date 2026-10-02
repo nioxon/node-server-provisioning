@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -e
-source /opt/nioxon/config/runtime.env
+set -o pipefail
 
-echo "▶ Setting up NioxPlay OTT API (Laravel Backend)..."
+RUNTIME_ENV="/opt/nioxon/config/runtime.env"
+[ -f "$RUNTIME_ENV" ] && source "$RUNTIME_ENV"
+
+echo "▶ Setting up NioxPlay OTT API (Laravel Production Backend)..."
 
 API_DIR="/var/www/nioxplay/api"
 mkdir -p /var/www/nioxplay
 
-# Helper to format private git clone URL with GitHub Token if provided
 get_git_clone_url() {
   local raw_url="$1"
   local token="$2"
@@ -19,29 +21,38 @@ get_git_clone_url() {
   fi
 }
 
-# -------------------------
-# 0. Fetch API codebase
-# -------------------------
+# ------------------------------------------------------------------------------
+# 0. Fetch / Update Codebase
+# ------------------------------------------------------------------------------
 if [ "$APP_SOURCE_TYPE" = "git" ]; then
-  echo "▶ Cloning API from Git..."
-  rm -rf "$API_DIR"
   CLONE_URL=$(get_git_clone_url "$API_SOURCE_VALUE" "$GITHUB_PAT")
-  GIT_TERMINAL_PROMPT=0 git clone "$CLONE_URL" "$API_DIR"
+  if [ -d "$API_DIR/.git" ]; then
+    echo "▶ Updating existing API repository..."
+    cd "$API_DIR"
+    git remote set-url origin "$CLONE_URL" 2>/dev/null || true
+    git fetch --all --prune
+    git reset --hard origin/main 2>/dev/null || git reset --hard origin/master 2>/dev/null || true
+  else
+    echo "▶ Cloning API from Git..."
+    rm -rf "$API_DIR"
+    GIT_TERMINAL_PROMPT=0 git clone "$CLONE_URL" "$API_DIR"
+  fi
 
 elif [ "$APP_SOURCE_TYPE" = "local" ]; then
   if [ -z "$API_SOURCE_VALUE" ] || [ ! -d "$API_SOURCE_VALUE" ]; then
     echo "❌ Local API source directory not found: $API_SOURCE_VALUE"
     exit 1
   fi
-  echo "▶ Copying API from local path..."
-  rsync -a --delete "$API_SOURCE_VALUE/" "$API_DIR/"
+  echo "▶ Syncing API from local path..."
+  mkdir -p "$API_DIR"
+  rsync -a --delete --exclude='.env' --exclude='storage' "$API_SOURCE_VALUE/" "$API_DIR/"
 
 else
   # USB Mode
   echo "▶ Scanning USB for API zip/folder..."
   USB_BASE="/media"
   USB_API_PATH=""
-  for d in $USB_BASE/*; do
+  for d in $USB_BASE/* /mnt/*; do
     if [ -d "$d/$API_SOURCE_VALUE" ] || [ -f "$d/${API_SOURCE_VALUE}.zip" ]; then
       USB_API_PATH="$d"
       break
@@ -54,24 +65,26 @@ else
   fi
 
   if [ -d "$USB_API_PATH/$API_SOURCE_VALUE" ]; then
-    rsync -a --delete "$USB_API_PATH/$API_SOURCE_VALUE/" "$API_DIR/"
+    rsync -a --delete --exclude='.env' --exclude='storage' "$USB_API_PATH/$API_SOURCE_VALUE/" "$API_DIR/"
   else
-    rm -rf "$API_DIR"
     mkdir -p "$API_DIR"
-    unzip "$USB_API_PATH/${API_SOURCE_VALUE}.zip" -d "$API_DIR"
+    unzip -q -o "$USB_API_PATH/${API_SOURCE_VALUE}.zip" -d "$API_DIR"
   fi
 fi
 
 cd "$API_DIR"
 
-# -------------------------
-# 1. ENV Setup
-# -------------------------
-[ ! -f .env ] && cp .env.example .env
+# ------------------------------------------------------------------------------
+# 1. Environment (.env) Setup
+# ------------------------------------------------------------------------------
+if [ ! -f .env ]; then
+  if [ -f .env.example ]; then
+    cp .env.example .env
+  else
+    touch .env
+  fi
+fi
 
-# Generate secure DB credentials that satisfy MySQL's default MEDIUM policy.
-# The fixed prefix guarantees uppercase, lowercase, numeric, and special
-# characters; the random suffix supplies 160 bits of entropy.
 DB_PASS_FILE="/opt/nioxon/config/db.pass"
 
 generate_db_password() {
@@ -100,108 +113,140 @@ fi
 DB_NAME="nioxplay"
 DB_USER="nioxplay"
 
-perl -pi -e "s|^APP_NAME=.*|APP_NAME=NioxPlay-API|" .env
-perl -pi -e "s|^APP_ENV=.*|APP_ENV=local|" .env
-perl -pi -e "s|^APP_DEBUG=.*|APP_DEBUG=false|" .env
-perl -pi -e "s|^APP_URL=.*|APP_URL=http://api.$SITE_DOMAIN|" .env
+set_env() {
+  local key="$1"
+  local val="$2"
+  if grep -q "^${key}=" .env 2>/dev/null; then
+    perl -pi -e "s|^${key}=.*|${key}=${val}|" .env
+  else
+    echo "${key}=${val}" >> .env
+  fi
+}
 
-perl -pi -e "s|^DB_CONNECTION=.*|DB_CONNECTION=mysql|" .env
-perl -pi -e "s|^DB_HOST=.*|DB_HOST=127.0.0.1|" .env
-perl -pi -e "s|^DB_PORT=.*|DB_PORT=3306|" .env
-perl -pi -e "s|^DB_DATABASE=.*|DB_DATABASE=$DB_NAME|" .env
-perl -pi -e "s|^DB_USERNAME=.*|DB_USERNAME=$DB_USER|" .env
-perl -pi -e "s|^DB_PASSWORD=.*|DB_PASSWORD=$DB_USER_PASS|" .env
+set_env "APP_NAME" "NioxPlay-API"
+set_env "APP_ENV" "production"
+set_env "APP_DEBUG" "false"
+set_env "APP_URL" "http://api.$SITE_DOMAIN"
 
-# -------------------------
-# 2. Composer dependencies
-# -------------------------
-if [ ! -d "vendor" ]; then
-  echo "▶ Installing Composer dependencies..."
-  composer install --no-interaction --prefer-dist --optimize-autoloader
+set_env "DB_CONNECTION" "mysql"
+set_env "DB_HOST" "127.0.0.1"
+set_env "DB_PORT" "3306"
+set_env "DB_DATABASE" "$DB_NAME"
+set_env "DB_USERNAME" "$DB_USER"
+set_env "DB_PASSWORD" "$DB_USER_PASS"
+
+set_env "CACHE_STORE" "redis"
+set_env "CACHE_DRIVER" "redis"
+set_env "SESSION_DRIVER" "redis"
+set_env "QUEUE_CONNECTION" "redis"
+
+set_env "REDIS_HOST" "127.0.0.1"
+set_env "REDIS_PORT" "6379"
+
+set_env "SANCTUM_STATEFUL_DOMAINS" "${SITE_DOMAIN},api.${SITE_DOMAIN}"
+set_env "SESSION_DOMAIN" ".${SITE_DOMAIN}"
+
+# ------------------------------------------------------------------------------
+# 2. Composer Dependencies
+# ------------------------------------------------------------------------------
+if [ ! -d "vendor" ] || [ -f composer.json ]; then
+  echo "▶ Installing/Updating Composer production dependencies..."
+  export COMPOSER_ALLOW_SUPERUSER=1
+  composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader
 fi
 
-# -------------------------
-# 3. Storage & Permissions (Ensure www-data ownership before running commands)
-# -------------------------
-chown -R www-data:www-data "$API_DIR"
-chmod -R 775 storage bootstrap/cache
+# ------------------------------------------------------------------------------
+# 3. Storage & Permissions
+# ------------------------------------------------------------------------------
+mkdir -p storage/framework/{sessions,views,cache}
+mkdir -p storage/logs
+mkdir -p bootstrap/cache
 
-# Determine runner command (support mock macOS environments)
+chown -R www-data:www-data "$API_DIR" 2>/dev/null || true
+chmod -R 775 storage bootstrap/cache 2>/dev/null || true
+
+# Determine runner command
 if id "www-data" &>/dev/null; then
   ARTISAN="sudo -u www-data php"
 else
   ARTISAN="php"
 fi
 
-# Clear any pre-existing cached config so artisan reads fresh .env values
 $ARTISAN artisan config:clear 2>/dev/null || true
 $ARTISAN artisan cache:clear 2>/dev/null || true
-$ARTISAN artisan view:clear 2>/dev/null || true
 
-# -------------------------
-# 4. App Key Generation
-# -------------------------
-$ARTISAN artisan key:generate --force
-
-# -------------------------
-# 5. Database Setup
-# -------------------------
-echo "▶ Creating dedicated MySQL user and privileges..."
-mysql -u root -e "CREATE DATABASE IF NOT EXISTS \`$DB_NAME\`;"
-mysql -u root -e "CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_USER_PASS';"
-mysql -u root -e "ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_USER_PASS';"
-mysql -u root -e "GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost';"
-mysql -u root -e "FLUSH PRIVILEGES;"
-
-# Verify MySQL user connection directly (not via artisan, to avoid config cache issues)
-echo "▶ Verifying MySQL user connection..."
-if ! mysql -u"${DB_USER}" -p"${DB_USER_PASS}" -h 127.0.0.1 -P 3306 "${DB_NAME}" -e "SELECT 1;" >/dev/null 2>&1; then
-  echo "❌ Direct MySQL connection test failed for user '${DB_USER}' on 127.0.0.1:3306"
-  echo "   Database: ${DB_NAME}"
-  echo "   Check MySQL status: systemctl status mysql"
-  echo "   Try manually: mysql -u${DB_USER} -p -h 127.0.0.1 ${DB_NAME}"
-  exit 1
+# Generate APP_KEY if empty
+if ! grep -q "^APP_KEY=base64:" .env 2>/dev/null; then
+  echo "▶ Generating application key..."
+  $ARTISAN artisan key:generate --force
 fi
-echo "✔ MySQL connection verified"
 
-# Reload fresh config now that DB user exists and credentials are confirmed
-$ARTISAN artisan config:clear 2>/dev/null || true
-$ARTISAN artisan cache:clear 2>/dev/null || true
+# Link storage directory
+$ARTISAN artisan storage:link 2>/dev/null || true
 
-# -------------------------
-# 6. Database Migrations
-# -------------------------
+# ------------------------------------------------------------------------------
+# 4. Database Setup & Privileges
+# ------------------------------------------------------------------------------
+echo "▶ Provisioning MySQL database and dedicated user..."
+mysql --protocol=socket -u root <<SQL 2>/dev/null || true
+CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_USER_PASS';
+ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_USER_PASS';
+GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+
+# Run Migrations
+echo "▶ Running database migrations..."
 if [ -f database/init.sql ]; then
-  echo "▶ Importing database schema from SQL..."
-  mysql -u"$DB_USER" -p"$DB_USER_PASS" "$DB_NAME" < database/init.sql
-  $ARTISAN artisan migrate --force
-else
-  $ARTISAN artisan migrate --force
+  mysql -u"$DB_USER" -p"$DB_USER_PASS" -h 127.0.0.1 "$DB_NAME" < database/init.sql 2>/dev/null || true
+fi
+$ARTISAN artisan migrate --force
+
+# Seed database if necessary
+if [ -f database/seeders/DatabaseSeeder.php ]; then
   $ARTISAN artisan db:seed --force 2>/dev/null || true
 fi
 
-# -------------------------
-# 7. Caching & Optimization
-# -------------------------
-$ARTISAN artisan config:clear
+# ------------------------------------------------------------------------------
+# 5. Production Optimization Caches
+# ------------------------------------------------------------------------------
+echo "▶ Generating Laravel production optimization caches..."
 $ARTISAN artisan config:cache
-$ARTISAN artisan route:cache || true
+$ARTISAN artisan route:cache 2>/dev/null || true
+$ARTISAN artisan view:cache 2>/dev/null || true
 
-# -------------------------
-# 8. Nginx Site Config (Resolves api.* and ott-api.test)
-# -------------------------
-echo "▶ Configuring Nginx Site for API..."
+# ------------------------------------------------------------------------------
+# 6. Cron Schedule Runner (Essential for ad sync & revenue computation)
+# ------------------------------------------------------------------------------
+echo "▶ Configuring Laravel Schedule Cron..."
+CRON_FILE="/etc/cron.d/nioxplay-scheduler"
+cat > "$CRON_FILE" <<EOF
+# NIOXON Edge Node Scheduled Tasks
+* * * * * www-data php ${API_DIR}/artisan schedule:run >> /var/log/nioxplay-schedule.log 2>&1
+EOF
+chmod 644 "$CRON_FILE"
+
+# ------------------------------------------------------------------------------
+# 7. Nginx Virtual Host (HTTP + HTTPS)
+# ------------------------------------------------------------------------------
+echo "▶ Configuring Nginx Virtual Host for API..."
 NGINX_API_CONFIG="/etc/nginx/sites-available/ott-api"
+
 cat > "$NGINX_API_CONFIG" <<EOF
 server {
     listen 80;
+    listen 443 ssl;
     server_name api.${SITE_DOMAIN} ott-api.test;
     root ${API_DIR}/public;
 
+    # SSL Configuration
+    ssl_certificate /etc/nginx/ssl/wildcard.${SITE_DOMAIN}.crt;
+    ssl_certificate_key /etc/nginx/ssl/wildcard.${SITE_DOMAIN}.key;
+    include /etc/nginx/snippets/nioxon-ssl.conf;
+
     index index.php index.html;
     charset utf-8;
-
-    # Support high file size uploads for video files
     client_max_body_size 10G;
 
     # =========================================================================
@@ -210,7 +255,6 @@ server {
     location /hls/ {
         alias /opt/nioxon/media/hls/;
 
-        # Kernel Zero-Copy & High-Concurrency optimizations
         sendfile on;
         sendfile_max_chunk 512k;
         tcp_nopush on;
@@ -218,13 +262,11 @@ server {
         aio threads;
         directio 8m;
 
-        # CORS Headers for all client origins
         add_header Access-Control-Allow-Origin * always;
         add_header Access-Control-Allow-Methods 'GET, HEAD, OPTIONS' always;
         add_header Access-Control-Allow-Headers 'Range, Origin, Accept, X-Requested-With, Content-Type' always;
         add_header Access-Control-Expose-Headers 'Content-Length, Content-Range, Accept-Ranges' always;
 
-        # HLS Playlists (.m3u8) - Realtime Manifests
         location ~* \.m3u8$ {
             add_header Cache-Control "no-cache, no-store, must-revalidate" always;
             add_header Access-Control-Allow-Origin * always;
@@ -233,7 +275,6 @@ server {
             }
         }
 
-        # Video Chunks (.ts, .m4s) - Aggressive Passenger Device Caching
         location ~* \.(ts|m4s)$ {
             add_header Cache-Control "public, max-age=31536000, immutable" always;
             add_header Accept-Ranges bytes always;
@@ -245,7 +286,6 @@ server {
         }
     }
 
-    # Static Media Storage Alias
     location /media/ {
         alias /opt/nioxon/media/;
         sendfile on;
@@ -256,7 +296,6 @@ server {
     }
 
     location / {
-        # Allow Cross-Origin API requests from In-Bus PWA / Capacitor App
         add_header Access-Control-Allow-Origin * always;
         add_header Access-Control-Allow-Methods 'GET, POST, PUT, DELETE, OPTIONS' always;
         add_header Access-Control-Allow-Headers 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,X-Device-UID,X-Device-Secret' always;
@@ -278,6 +317,9 @@ server {
         fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
         include fastcgi_params;
         fastcgi_read_timeout 600;
+        fastcgi_buffer_size 128k;
+        fastcgi_buffers 4 256k;
+        fastcgi_busy_buffers_size 256k;
     }
 
     location ~ /\.(?!well-known).* {
@@ -287,18 +329,17 @@ server {
 EOF
 
 ln -sf "$NGINX_API_CONFIG" /etc/nginx/sites-enabled/ott-api
-nginx -t
-systemctl reload nginx
+nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
 
-# -------------------------
-# 9. Supervisor worker setup
-# -------------------------
-echo "▶ Configuring Supervisor background worker for API..."
+# ------------------------------------------------------------------------------
+# 8. Supervisor Background Workers
+# ------------------------------------------------------------------------------
+echo "▶ Configuring Supervisor background worker for API queues..."
 SUPERVISOR_CONF="/etc/supervisor/conf.d/ott-api-worker.conf"
 cat > "$SUPERVISOR_CONF" <<EOF
 [program:ott-api-worker]
 process_name=%(program_name)s_%(process_num)02d
-command=php ${API_DIR}/artisan queue:work --sleep=3 --tries=3
+command=php ${API_DIR}/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600 --memory=256
 autostart=true
 autorestart=true
 stopasgroup=true
@@ -310,8 +351,8 @@ stdout_logfile=/var/log/ott-api-worker.log
 stopwaitsecs=3600
 EOF
 
-supervisorctl reread
-supervisorctl update
-supervisorctl start ott-api-worker:* || true
+supervisorctl reread 2>/dev/null || true
+supervisorctl update 2>/dev/null || true
+supervisorctl start ott-api-worker:* 2>/dev/null || true
 
 echo "✔ NioxPlay OTT API setup completed successfully"

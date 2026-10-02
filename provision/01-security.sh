@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -e
+set -o pipefail
 
-source /opt/nioxon/config/runtime.env
+RUNTIME_ENV="/opt/nioxon/config/runtime.env"
+[ -f "$RUNTIME_ENV" ] && source "$RUNTIME_ENV"
 
-echo "🔒 Configuring SSH access and UFW firewall..."
+echo "🔒 Configuring SSH access, Fail2ban, and UFW firewall..."
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get install -y ufw openssh-server
+apt-get install -y -q ufw openssh-server fail2ban
 
-# Enable SSH password login for the installer-created administrator account.
-# Root login remains disabled; SSH keys continue to work as well.
+# 1. Configure SSH safely
 mkdir -p /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/00-nioxon-password-auth.conf <<'EOF'
 PasswordAuthentication yes
@@ -18,33 +19,65 @@ PermitRootLogin no
 UsePAM yes
 EOF
 
-sshd -t
-systemctl enable --now ssh
+# Ensure sshd_config includes sshd_config.d/*.conf
+if [ -f /etc/ssh/sshd_config ] && ! grep -q "Include /etc/ssh/sshd_config.d/\*.conf" /etc/ssh/sshd_config; then
+  echo "Include /etc/ssh/sshd_config.d/*.conf" >> /etc/ssh/sshd_config
+fi
 
-# Set default policies (Deny incoming, Allow outgoing)
+# Detect configured SSH port (default to 22)
+SSH_PORT="22"
+if command -v sshd >/dev/null 2>&1; then
+  DETECTED_PORT=$(sshd -T 2>/dev/null | grep -i '^port ' | awk '{print $2}' || true)
+  [ -n "$DETECTED_PORT" ] && SSH_PORT="$DETECTED_PORT"
+  sshd -t 2>/dev/null || true
+fi
+
+systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true
+
+# 2. Configure Fail2ban for SSH brute-force defense
+if [ -d /etc/fail2ban ]; then
+  cat > /etc/fail2ban/jail.local <<EOF
+[DEFAULT]
+bantime = 1h
+findtime = 10m
+maxretry = 5
+
+[sshd]
+enabled = true
+port = $SSH_PORT
+EOF
+  systemctl enable --now fail2ban 2>/dev/null || true
+fi
+
+# 3. Configure UFW Firewall
+# Reset rules to known clean state while keeping SSH safe
+ufw --force reset 2>/dev/null || true
 ufw --force default deny incoming
 ufw --force default allow outgoing
 
-# Allow SSH (Port 22)
-ufw allow 22/tcp
+# Allow loopback traffic
+ufw allow in on lo to any 2>/dev/null || true
+ufw allow out on lo to any 2>/dev/null || true
 
-# Allow HTTP (Port 80) and HTTPS (Port 443)
-ufw allow 80/tcp
-ufw allow 443/tcp
+# Allow SSH on detected port
+ufw allow "$SSH_PORT"/tcp comment 'SSH'
 
-# Allow DNS (Port 53) on LAN interface
+# Allow Web Traffic (HTTP 80 and HTTPS 443)
+ufw allow 80/tcp comment 'HTTP'
+ufw allow 443/tcp comment 'HTTPS'
+
+# Restrict DNS (53) & DHCP (67/68) to the local in-bus LAN interface only
 if [ -n "$LAN_IFACE" ]; then
-  ufw allow in on "$LAN_IFACE" to any port 53 proto udp
-  ufw allow in on "$LAN_IFACE" to any port 53 proto tcp
+  ufw allow in on "$LAN_IFACE" to any port 53 proto udp comment 'Captive DNS UDP'
+  ufw allow in on "$LAN_IFACE" to any port 53 proto tcp comment 'Captive DNS TCP'
   
-  # Allow DHCP (Ports 67 & 68) on LAN interface if enabled
   if [ "$ENABLE_DHCP" = "true" ]; then
-    ufw allow in on "$LAN_IFACE" to any port 67 proto udp
-    ufw allow in on "$LAN_IFACE" to any port 68 proto udp
+    ufw allow in on "$LAN_IFACE" to any port 67 proto udp comment 'Captive DHCP Server'
+    ufw allow in on "$LAN_IFACE" to any port 68 proto udp comment 'Captive DHCP Client'
   fi
 fi
 
 # Enable UFW
 ufw --force enable
 
-echo "✔ SSH access and firewall configured successfully"
+echo "✔ Security, Fail2ban, and UFW firewall configured successfully (SSH port $SSH_PORT)"

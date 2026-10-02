@@ -1,27 +1,44 @@
 #!/usr/bin/env bash
+# ==============================================================================
+# NIOXON Edge Server Provisioning & Management CLI
+# Production Edition for In-Bus Edge Hardware & Offline Local CDN
+# Features: Resume, Rollback, Diagnostics, Health Watchdog, Video Packager
+# ==============================================================================
 set -e
+set -o pipefail
 
 BASE_DIR="/opt/nioxon"
 CONFIG_DIR="$BASE_DIR/config"
 PROVISION_DIR="$BASE_DIR/provision"
 RUNTIME_ENV="$CONFIG_DIR/runtime.env"
 STATE_FILE="$CONFIG_DIR/state.log"
+FAILED_STEP_FILE="$CONFIG_DIR/failed.step"
 LOG_FILE="$CONFIG_DIR/provision.log"
 
-# Ensure config directory exists & writable
+# Ensure config directory exists & is secure
 mkdir -p "$CONFIG_DIR"
-chmod 755 "$CONFIG_DIR"
+chmod 750 "$CONFIG_DIR" 2>/dev/null || true
 
-
-# ---------------- UI ----------------
-green(){ echo -e "\033[32m$1\033[0m"; }
-red(){ echo -e "\033[31m$1\033[0m"; }
+# ---------------- UI & Color Tokens ----------------
+green() { echo -e "\033[32m$1\033[0m"; }
+red()   { echo -e "\033[31m$1\033[0m"; }
 yellow(){ echo -e "\033[33m$1\033[0m"; }
-bold(){ echo -e "\033[1m$1\033[0m"; }
+blue()  { echo -e "\033[34m$1\033[0m"; }
+bold()  { echo -e "\033[1m$1\033[0m"; }
+
+# Clean terminal state on exit
+cleanup() {
+  tput cnorm 2>/dev/null || true
+  if [ -n "${CURRENT_SPINNER_PID:-}" ] && kill -0 "$CURRENT_SPINNER_PID" 2>/dev/null; then
+    kill "$CURRENT_SPINNER_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
 
 spinner() {
   local pid=$1
   local spin='-\|/'
+  tput civis 2>/dev/null || true
   while kill -0 "$pid" 2>/dev/null; do
     for i in {0..3}; do
       printf "\r  %s " "${spin:$i:1}"
@@ -29,11 +46,20 @@ spinner() {
     done
   done
   printf "\r"
+  tput cnorm 2>/dev/null || true
 }
 
-# ---------------- RESUME / RETRY ----------------
+# ---------------- Resume / Retry / Rollback State Tracking ----------------
 mark_done() {
   grep -qx "$1" "$STATE_FILE" 2>/dev/null || echo "$1" >> "$STATE_FILE"
+}
+
+unmark_done() {
+  local step="$1"
+  if [ -f "$STATE_FILE" ]; then
+    grep -vx "$step" "$STATE_FILE" > "$STATE_FILE.tmp" 2>/dev/null || true
+    mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
+  fi
 }
 
 is_done() {
@@ -41,21 +67,91 @@ is_done() {
 }
 
 reset_state() {
-  rm -f "$STATE_FILE"
+  rm -f "$STATE_FILE" "$FAILED_STEP_FILE"
 }
 
-# ---------------- Helpers ----------------
+set_failed_step() {
+  echo "$1" > "$FAILED_STEP_FILE"
+}
+
+get_failed_step() {
+  if [ -f "$FAILED_STEP_FILE" ]; then
+    cat "$FAILED_STEP_FILE" | tr -d '[:space:]'
+  else
+    echo ""
+  fi
+}
+
+clear_failed_step() {
+  rm -f "$FAILED_STEP_FILE"
+}
+
+# ---------------- Rollback Handlers ----------------
+rollback_step() {
+  local step="$1"
+  if [ -z "$step" ]; then
+    red "❌ No step specified to roll back."
+    return 1
+  fi
+
+  bold "⏪ Rolling back step: $step"
+  echo -e "\n=== Rolling Back Step: $step at $(date) ===" >> "$LOG_FILE"
+
+  local rollback_script="$PROVISION_DIR/rollback/$step.sh"
+  if [ -f "$rollback_script" ]; then
+    bash "$rollback_script" >> "$LOG_FILE" 2>&1 &
+    CURRENT_SPINNER_PID=$!
+    spinner $CURRENT_SPINNER_PID
+    wait $CURRENT_SPINNER_PID && {
+      green "✔ Rollback for $step succeeded"
+      CURRENT_SPINNER_PID=""
+    } || {
+      CURRENT_SPINNER_PID=""
+      yellow "⚠️  Rollback script for $step reported warnings (check $LOG_FILE)"
+    }
+  else
+    yellow "ℹ️  No dedicated rollback script at $rollback_script; cleared from state."
+  fi
+
+  unmark_done "$step"
+  if [ "$(get_failed_step)" = "$step" ]; then
+    clear_failed_step
+  fi
+}
+
+rollback_all() {
+  bold "⏪ Rolling back ALL completed steps in reverse order (LIFO)..."
+  if [ ! -f "$STATE_FILE" ] || [ ! -s "$STATE_FILE" ]; then
+    yellow "ℹ️  No completed steps recorded in $STATE_FILE."
+    clear_failed_step
+    return 0
+  fi
+
+  # Read completed steps into array and reverse
+  local steps=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] && steps=("$line" "${steps[@]}")
+  done < "$STATE_FILE"
+
+  for s in "${steps[@]}"; do
+    rollback_step "$s"
+  done
+
+  reset_state
+  green "✔ Full rollback completed. All state reset."
+}
+
+# ---------------- Hardware & Network Detection Helpers ----------------
 detect_lan() {
   if command -v nmcli >/dev/null 2>&1; then
     local dev
-    dev=$(nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="ethernet"{print $1; exit}')
+    dev=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="ethernet"{print $1; exit}')
     if [ -n "$dev" ]; then
       echo "$dev"
       return 0
     fi
   fi
 
-  # Fallback: scan /sys/class/net/ for interfaces starting with 'e' (ethernet)
   for dev in /sys/class/net/e*; do
     if [ -d "$dev" ]; then
       basename "$dev"
@@ -63,7 +159,6 @@ detect_lan() {
     fi
   done
 
-  # Second fallback: scan /sys/class/net/ and ignore 'lo' and wireless 'w'
   for dev in /sys/class/net/*; do
     if [ -d "$dev" ]; then
       local name
@@ -74,62 +169,58 @@ detect_lan() {
       fi
     fi
   done
-  
-  echo ""
+  echo "eth0"
 }
 
 detect_wifi() {
   if command -v nmcli >/dev/null 2>&1; then
     local dev
-    dev=$(nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="wifi"{print $1; exit}')
+    dev=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="wifi"{print $1; exit}')
     if [ -n "$dev" ]; then
       echo "$dev"
       return 0
     fi
   fi
 
-  # Fallback: scan /sys/class/net/ for interfaces starting with 'w'
   for dev in /sys/class/net/w*; do
     if [ -d "$dev" ]; then
       basename "$dev"
       return 0
     fi
   done
-  
   echo ""
 }
 
 require_internet() {
-  curl -fsSL https://google.com >/dev/null || {
-    red "❌ Internet not available"
+  if curl -fsSL --connect-timeout 4 https://1.1.1.1 >/dev/null 2>&1 || \
+     curl -fsSL --connect-timeout 4 https://google.com >/dev/null 2>&1 || \
+     curl -fsSL --connect-timeout 4 https://github.com >/dev/null 2>&1; then
+    return 0
+  else
+    red "❌ Internet connection not reachable (tried 1.1.1.1, google.com, github.com)"
+    yellow "   Please verify WAN interface / mobile gateway connectivity."
     exit 1
-  }
+  fi
 }
 
 parse_pat_file() {
   local fpath="$1"
   local val=""
   while IFS= read -r line || [ -n "$line" ]; do
-    # Trim whitespace and CR
     line=$(echo "$line" | tr -d '\r' | sed -e 's/^[ \t]*//' -e 's/[ \t]*$//')
     [ -z "$line" ] && continue
     [[ "$line" == "#"* ]] && continue
     
-    # Normalize spaces around '='
     local line_norm
     line_norm=$(echo "$line" | sed 's/[ \t]*=[ \t]*/=/g')
-    
-    # Convert to uppercase for comparison of the key part
     local upper_line_norm
     upper_line_norm=$(echo "$line_norm" | tr '[:lower:]' '[:upper:]')
     
     if [[ "$upper_line_norm" == *"PAT="* ]]; then
-      # Extract the value from the original normalized line to preserve case
       val="${line_norm#*=}"
       val=$(echo "$val" | sed -e 's/^[ \t"'\'']*//' -e 's/[ \t"'\'']*$//')
       break
     elif [ -z "$val" ]; then
-      # Store the first non-comment non-empty line as fallback
       val=$(echo "$line" | sed -e 's/^[ \t"'\'']*//' -e 's/[ \t"'\'']*$//')
     fi
   done < "$fpath"
@@ -140,15 +231,12 @@ detect_usb_pat() {
   local search_dirs=("/media" "/mnt")
   local file_names=("github.pat" "github_pat.txt" "pat.txt" "nioxon_pat.txt")
 
-  echo "🔍 Scanning already mounted directories..." >&2
-  # 1. Check already mounted directories (Desktop automount or manual mount)
   for base in "${search_dirs[@]}"; do
     if [ -d "$base" ]; then
       for fname in "${file_names[@]}"; do
         local found_file
         found_file=$(find "$base" -maxdepth 3 -name "$fname" -type f 2>/dev/null | head -n 1)
         if [ -n "$found_file" ] && [ -f "$found_file" ]; then
-          echo "  - Found PAT file in mounted directory: $found_file" >&2
           local val
           val=$(parse_pat_file "$found_file")
           if [ -n "$val" ]; then
@@ -160,13 +248,9 @@ detect_usb_pat() {
     fi
   done
 
-  echo "🔍 Scanning block devices for USB drives..." >&2
-  # 2. If not found, try to auto-detect and mount any plugged-in USB drive (Headless Server)
+  # Check block devices for unmounted USB drives
   local temp_mount="/tmp/nioxon_usb_mount"
   local usb_devs=()
-  
-  local usb_parts=()
-  local usb_disks=()
   
   if [ -d "/sys/class/block" ]; then
     for dev_path in /sys/class/block/*; do
@@ -177,167 +261,146 @@ detect_usb_pat() {
           local sys_path
           sys_path=$(readlink -f "$dev_path" 2>/dev/null || true)
           if [[ "$sys_path" == */usb* ]]; then
-            if [ -f "$dev_path/partition" ]; then
-              usb_parts+=("/dev/$dev_name")
-            else
-              # Exclude loop, ram, etc. just in case
-              if [[ "$dev_name" =~ ^(sd[a-z]|nvme[0-9]n[0-9]|mmcblk[0-9])$ ]]; then
-                usb_disks+=("/dev/$dev_name")
-              fi
-            fi
+            usb_devs+=("/dev/$dev_name")
           fi
         fi
       fi
     done
   fi
 
-  # Combine: try partitions first, then whole disks
-  usb_devs=("${usb_parts[@]}" "${usb_disks[@]}")
-
-  # Fallback to /dev/disk/by-id/usb-* if usb_devs is still empty
-  if [ ${#usb_devs[@]} -eq 0 ] && [ -d "/dev/disk/by-id" ]; then
-    for link in /dev/disk/by-id/usb-*; do
-      if [ -L "$link" ]; then
-        local real_dev
-        real_dev=$(readlink -f "$link")
-        if [[ ! " ${usb_devs[*]} " =~ " ${real_dev} " ]]; then
-          usb_devs+=("$real_dev")
-        fi
-      fi
-    done
-  fi
-
-  # Fallback to general /dev/sd* (including sda) if still empty
-  if [ ${#usb_devs[@]} -eq 0 ]; then
-    for dev in /dev/sd[a-z][0-9] /dev/sd[a-z]; do
-      if [ -b "$dev" ]; then
-        usb_devs+=("$dev")
-      fi
-    done
-  fi
-
-  if [ ${#usb_devs[@]} -eq 0 ]; then
-    echo "  ❌ No USB block devices detected" >&2
-    rmdir "$temp_mount" >/dev/null 2>&1 || true
-    return 1
-  fi
-
-  # Detect root disk to avoid scanning/mounting the host system drive
-  local root_partition
-  root_partition=$(findmnt -no SOURCE / 2>/dev/null || grep -w "/" /proc/mounts | awk '{print $1}' | head -n 1 || true)
-  local root_disk=""
-  if [ -n "$root_partition" ]; then
-    root_disk=$(echo "$root_partition" | sed -E 's/p?[0-9]+$//')
-    echo "  - Identified root OS disk: $root_disk (excluding from search)" >&2
-  fi
-
   for dev in "${usb_devs[@]}"; do
     if [ -b "$dev" ]; then
-      # Exclude root OS disk and its partitions
-      if [ -n "$root_disk" ] && [[ "$dev" == "$root_disk"* ]]; then
-        continue
-      fi
-      
-      echo "  - Evaluating block device: $dev" >&2
-      # Check if already mounted
-      local mnt_point
-      mnt_point=$(findmnt -no TARGET "$dev" 2>/dev/null || grep -w "$dev" /proc/mounts | awk '{print $2}' | head -n 1 || true)
-      
-      if [ -n "$mnt_point" ] && [ -d "$mnt_point" ]; then
-        echo "    - Device $dev is already mounted at $mnt_point. Scanning..." >&2
+      mkdir -p "$temp_mount"
+      if mount -o ro "$dev" "$temp_mount" 2>/dev/null || mount "$dev" "$temp_mount" 2>/dev/null; then
         for fname in "${file_names[@]}"; do
-          local fpath
-          fpath=$(find "$mnt_point" -maxdepth 3 -name "$fname" -type f 2>/dev/null | head -n 1)
-          if [ -n "$fpath" ] && [ -f "$fpath" ]; then
-            echo "      - Found PAT file: $fpath" >&2
+          local fpath="$temp_mount/$fname"
+          if [ -f "$fpath" ]; then
             local val
             val=$(parse_pat_file "$fpath")
             if [ -n "$val" ]; then
+              umount "$temp_mount" 2>/dev/null || true
+              rmdir "$temp_mount" 2>/dev/null || true
               echo "$val"
               return 0
             fi
           fi
         done
-      else
-        echo "    - Device $dev is not mounted. Attempting to mount temporarily..." >&2
-        mkdir -p "$temp_mount"
-        local mount_err
-        mount_err=$(mount -o ro "$dev" "$temp_mount" 2>&1)
-        local mount_status=$?
-        
-        # Try without -o ro if read-only mount failed (some filesystems/drivers prefer default mount)
-        if [ $mount_status -ne 0 ]; then
-          mount_err=$(mount "$dev" "$temp_mount" 2>&1)
-          mount_status=$?
-        fi
-        
-        if [ $mount_status -eq 0 ]; then
-          echo "      - Successfully mounted $dev" >&2
-          for fname in "${file_names[@]}"; do
-            local fpath="$temp_mount/$fname"
-            if [ -f "$fpath" ]; then
-              echo "      - Found PAT file on mounted USB: $fpath" >&2
-              local val
-              val=$(parse_pat_file "$fpath")
-              if [ -n "$val" ]; then
-                umount "$temp_mount" >/dev/null 2>&1 || umount -l "$temp_mount" >/dev/null 2>&1
-                rmdir "$temp_mount" >/dev/null 2>&1 || true
-                echo "$val"
-                return 0
-              fi
-            fi
-          done
-          umount "$temp_mount" >/dev/null 2>&1 || umount -l "$temp_mount" >/dev/null 2>&1
-        else
-          echo "      ❌ Failed to mount $dev: $mount_err" >&2
-        fi
+        umount "$temp_mount" 2>/dev/null || true
       fi
     fi
   done
 
-  rmdir "$temp_mount" >/dev/null 2>&1 || true
-  echo "  ❌ PAT file not found on any USB drives" >&2
+  rmdir "$temp_mount" 2>/dev/null || true
   return 1
 }
 
-# ---------------- Step Runner (WITH RESUME) ----------------
+# ---------------- Step Runner With Resumption & Rollback ----------------
 run_step() {
   local step="$1"
   local label="$2"
 
   if is_done "$step"; then
-    yellow "• $label (skipped)"
-    return
+    yellow "• $label (skipped - already completed)"
+    return 0
   fi
 
-  printf "• %-30s" "$label"
+  printf "• %-36s" "$label"
   echo -e "\n=== Running Step: $step ($label) at $(date) ===" >> "$LOG_FILE"
+  
   bash "$PROVISION_DIR/$step.sh" >> "$LOG_FILE" 2>&1 &
-  spinner $!
-  wait $! && {
+  CURRENT_SPINNER_PID=$!
+  spinner $CURRENT_SPINNER_PID
+  if wait $CURRENT_SPINNER_PID; then
     green "✔ Done"
     mark_done "$step"
-  } || {
+    clear_failed_step
+    CURRENT_SPINNER_PID=""
+  else
+    CURRENT_SPINNER_PID=""
     red "✖ Failed ($step)"
+    set_failed_step "$step"
     echo "----------------------------------------"
-    echo "Last 15 lines of log ($LOG_FILE):"
-    tail -n 15 "$LOG_FILE"
+    echo "Last 20 lines of log ($LOG_FILE):"
+    tail -n 20 "$LOG_FILE"
     echo "----------------------------------------"
     echo "Review the full log at: $LOG_FILE"
-    exit 1
-  }
+
+    # Automated Non-Interactive Handling
+    if [ "${AUTO_ROLLBACK:-false}" = "true" ] || [ "${AUTO_ROLLBACK:-false}" = "all" ]; then
+      if [ "${AUTO_ROLLBACK:-false}" = "all" ]; then
+        rollback_all
+      else
+        rollback_step "$step"
+      fi
+      exit 1
+    fi
+
+    if [ "${NON_INTERACTIVE:-false}" = "true" ] || [ ! -t 0 ]; then
+      echo -e "\n${BOLD}${YELLOW}Failure Recovery Options:${NC}"
+      echo -e "  👉 To retry this failed step:       ${BOLD}sudo nioxon retry${NC}"
+      echo -e "  👉 To resume from this step:        ${BOLD}sudo nioxon resume${NC}"
+      echo -e "  👉 To rollback this failed step:    ${BOLD}sudo nioxon rollback${NC}"
+      echo -e "  👉 To rollback all completed steps: ${BOLD}sudo nioxon rollback all${NC}"
+      exit 1
+    fi
+
+    # Interactive Recovery Prompt
+    echo -e "\n${BOLD}${YELLOW}⚠️  Step '$step' failed! Choose recovery action:${NC}"
+    echo "  [r] Retry this step immediately"
+    echo "  [b] Rollback this step's changes"
+    echo "  [a] Rollback ALL completed steps and reset state"
+    echo "  [s] Skip this step and proceed to next"
+    echo "  [q] Quit and resume later (sudo nioxon resume)"
+    
+    read -p "Select action [r/b/a/s/q]: " failure_action
+    case "$failure_action" in
+      [Rr]*)
+        echo "🔄 Retrying step: $step..."
+        run_step "$step" "$label"
+        ;;
+      [Bb]*)
+        rollback_step "$step"
+        exit 1
+        ;;
+      [Aa]*)
+        rollback_all
+        exit 1
+        ;;
+      [Ss]*)
+        yellow "⚠️  Skipping step '$step' per operator instruction."
+        mark_done "$step"
+        clear_failed_step
+        return 0
+        ;;
+      *)
+        echo "🛑 Aborting provisioning. Checkpoint saved. Run 'sudo nioxon resume' to continue anytime."
+        exit 1
+        ;;
+    esac
+  fi
 }
 
-# ---------------- Commands ----------------
+# ---------------- Configuration Workflow ----------------
 configure() {
   bold "⚙️ NIOXON Configuration"
 
   LAN_IFACE=$(detect_lan)
-  LAN_IFACE=${LAN_IFACE:-eth0}
   WIFI_IFACE=$(detect_wifi)
 
-  read -p "Use default configuration values? (y/n) [y]: " USE_DEFAULTS
-  USE_DEFAULTS=${USE_DEFAULTS:-y}
+  local non_interactive=false
+  for arg in "$@"; do
+    if [[ "$arg" == "--defaults" || "$arg" == "-y" ]]; then
+      non_interactive=true
+    fi
+  done
+  [ "${NIOXON_NONINTERACTIVE:-0}" = "1" ] && non_interactive=true
+
+  if [ "$non_interactive" = "true" ]; then
+    USE_DEFAULTS="y"
+  else
+    read -p "Use default configuration values? (y/n) [y]: " USE_DEFAULTS
+    USE_DEFAULTS=${USE_DEFAULTS:-y}
+  fi
 
   if [[ "$USE_DEFAULTS" =~ ^[Yy] ]]; then
     PROJECT_NAME="nioxon"
@@ -352,6 +415,8 @@ configure() {
     GITHUB_PAT=$(detect_usb_pat || true)
     if [ -n "$GITHUB_PAT" ]; then
       green "🔑 GitHub PAT successfully loaded from USB drive"
+    elif [ "$non_interactive" = "true" ]; then
+      GITHUB_PAT="${GITHUB_PAT:-}"
     else
       read -sp "GitHub Personal Access Token (for private repos, hidden): " GITHUB_PAT
       echo ""
@@ -380,8 +445,8 @@ configure() {
       ENABLE_DHCP="false"
     fi
 
-    read -p "App deployment source (usb/git/local) [usb]: " APP_SOURCE_TYPE
-    APP_SOURCE_TYPE=${APP_SOURCE_TYPE:-usb}
+    read -p "App deployment source (usb/git/local) [git]: " APP_SOURCE_TYPE
+    APP_SOURCE_TYPE=${APP_SOURCE_TYPE:-git}
 
     GITHUB_PAT=""
     if [ "$APP_SOURCE_TYPE" = "git" ]; then
@@ -402,7 +467,6 @@ configure() {
       read -p "Local API Directory Path: " API_SOURCE_VALUE
       read -p "Local Frontend Directory Path: " FRONTEND_SOURCE_VALUE
     else
-      # USB Mode Defaults
       API_SOURCE_VALUE="nioxplay-app-ott-api"
       FRONTEND_SOURCE_VALUE="niox-play"
     fi
@@ -422,66 +486,388 @@ FRONTEND_SOURCE_VALUE=$FRONTEND_SOURCE_VALUE
 GITHUB_PAT=$GITHUB_PAT
 EOF
 
-  green "✔ Configuration saved"
+  chmod 600 "$RUNTIME_ENV"
+  green "✔ Configuration saved to $RUNTIME_ENV"
 }
 
+# ---------------- Installation Pipeline ----------------
 install() {
-  bold "🚀 NIOXON Provisioning"
+  bold "🚀 NIOXON Full Stack Provisioning"
 
   [ ! -f "$RUNTIME_ENV" ] && {
-    red "Run: nioxon configure"
+    red "❌ runtime.env missing. Run: sudo nioxon configure"
     exit 1
   }
 
   source "$RUNTIME_ENV"
-  require_internet
 
-  bold "🔵 Phase 1 — System"
-  run_step "00-system" "System update"
-  run_step "01-security" "Security"
+  # Process auto-rollback and non-interactive flags
+  for arg in "$@"; do
+    if [[ "$arg" == "--auto-rollback" ]]; then
+      AUTO_ROLLBACK="true"
+    elif [[ "$arg" == "--auto-rollback=all" ]]; then
+      AUTO_ROLLBACK="all"
+    elif [[ "$arg" == "-y" || "$arg" == "--defaults" ]]; then
+      NON_INTERACTIVE="true"
+    fi
+  done
+  [ "${NIOXON_NONINTERACTIVE:-0}" = "1" ] && NON_INTERACTIVE="true"
+
+  # Only require internet if using git source
+  if [ "$APP_SOURCE_TYPE" = "git" ]; then
+    require_internet
+  fi
+
+  bold "\n🔵 Phase 1 — System Base & Infrastructure Hardening"
+  run_step "00-system"          "System base & packages"
+  run_step "01-security"        "Firewall, SSH & Fail2ban"
   run_step "02-network-manager" "NetworkManager"
-  run_step "03-nginx" "Nginx"
-  run_step "03b-local-cdn" "Local HLS CDN (Zero-Buffering)"
-  run_step "04-php" "PHP"
-  run_step "05-mysql" "MySQL"
-  run_step "06-node" "Node.js"
-  run_step "07-redis" "Redis"
-  run_step "08-supervisor" "Supervisor"
-  bold "⚠ Phase 2 — Captive Network"
-  run_step "10-lan" "LAN Netplan"
-  run_step "11-dns" "Captive DNS"
-  run_step "12-redirect" "HTTP Redirect"
-  run_step "13-ott-api" "OTT API Setup (Laravel)"
-  run_step "14-niox-play" "Niox Play Setup (Frontend)"
-  run_step "15-monitoring" "API health monitoring"
+  run_step "03-nginx"           "Nginx core web server"
+  run_step "03b-local-cdn"      "Zero-buffering HLS CDN engine"
+  run_step "04-php"             "PHP 8.3 & Composer"
+  run_step "05-mysql"           "MySQL 8 & security hardening"
+  run_step "06-node"            "Node.js 20 LTS & PM2"
+  run_step "07-redis"           "Redis caching engine"
+  run_step "08-supervisor"      "Supervisor process manager"
+  run_step "09-ssl"             "Local CA & Wildcard SSL"
 
-  green "🎉 Done → http://$SITE_DOMAIN"
+  bold "\n🟡 Phase 2 — In-Bus Captive Network & Edge Applications"
+  run_step "10-lan"             "LAN Netplan static IP"
+  run_step "11-dns"             "Captive DNS & DHCP"
+  run_step "12-redirect"        "Captive portal landing & probes"
+  run_step "13-ott-api"         "NioxPlay OTT API (Laravel)"
+  run_step "14-niox-play"       "NioxPlay Frontend (Vue SPA)"
+  run_step "15-monitoring"      "API health watchdog"
+  run_step "16-maintenance"     "Logrotate & disk maintenance"
+
+  clear_failed_step
+
+  echo -e "\n${BOLD}${GREEN}====================================================${NC}"
+  echo -e "${BOLD}${GREEN}🎉 Provisioning Complete! In-Bus Media Box is Ready!${NC}"
+  echo -e "${BOLD}${GREEN}====================================================${NC}"
+  echo -e "👉 Passenger Portal:  ${BOLD}http://${SITE_DOMAIN}${NC} (or https://${SITE_DOMAIN})"
+  echo -e "👉 Private OTT API:   ${BOLD}http://api.${SITE_DOMAIN}${NC}"
+  echo -e "👉 Captive Portal IP: ${BOLD}http://${LAN_IP}${NC}"
+  echo -e "👉 Local CA Cert:     ${BOLD}http://${SITE_DOMAIN}/ca.crt${NC}"
 }
 
 setup() {
   local force=false
-  if [ "$1" = "--force" ] || [ "$1" = "-f" ]; then
-    force=true
-  fi
+  for arg in "$@"; do
+    if [[ "$arg" == "--force" || "$arg" == "-f" ]]; then
+      force=true
+    fi
+  done
 
   if [ "$force" = "true" ]; then
+    yellow "⚠️  Force mode enabled: wiping prior state log..."
     reset_state
     rm -f "$LOG_FILE"
   fi
 
-  configure
-  install
+  configure "$@"
+  install "$@"
 }
 
-# ---------------- Router ----------------
-case "$1" in
-  setup) setup "$2" ;;
-  configure) configure ;;
-  install) install ;;
+resume() {
+  bold "▶ Resuming NIOXON Provisioning from last checkpoint..."
+  local failed
+  failed=$(get_failed_step)
+  if [ -n "$failed" ]; then
+    yellow "ℹ️  Resuming at previously failed step: $failed"
+  fi
+  install "$@"
+}
+
+rollback_cmd() {
+  local target="${1:-}"
+  if [ "$target" = "all" ]; then
+    rollback_all
+  elif [ -n "$target" ]; then
+    rollback_step "$target"
+  else
+    local failed
+    failed=$(get_failed_step)
+    if [ -n "$failed" ]; then
+      yellow "ℹ️  Rolling back recorded failed step: $failed"
+      rollback_step "$failed"
+    else
+      local last_done
+      last_done=$(tail -n 1 "$STATE_FILE" 2>/dev/null || true)
+      if [ -n "$last_done" ]; then
+        yellow "ℹ️  Rolling back most recently completed step: $last_done"
+        rollback_step "$last_done"
+      else
+        yellow "ℹ️  No completed or failed steps found to roll back."
+      fi
+    fi
+  fi
+}
+
+retry_cmd() {
+  local failed
+  failed=$(get_failed_step)
+  if [ -z "$failed" ]; then
+    yellow "ℹ️  No failed step recorded. Resuming normal installation..."
+  else
+    bold "🔄 Retrying recorded failed step: $failed..."
+    unmark_done "$failed"
+    clear_failed_step
+  fi
+  install "$@"
+}
+
+# ---------------- Fast Production Code Deployment ----------------
+deploy() {
+  bold "⚡ NIOXON Production Code Update (Zero Infrastructure Rebuild)"
+  
+  [ ! -f "$RUNTIME_ENV" ] && {
+    red "❌ runtime.env missing. Run: sudo nioxon configure"
+    exit 1
+  }
+  source "$RUNTIME_ENV"
+
+  echo -e "\n▶ Step 1: Deploying API updates..."
+  bash "$PROVISION_DIR/13-ott-api.sh"
+
+  echo -e "\n▶ Step 2: Compiling Frontend updates..."
+  bash "$PROVISION_DIR/14-niox-play.sh"
+
+  echo -e "\n▶ Step 3: Reloading services..."
+  systemctl reload nginx 2>/dev/null || true
+  supervisorctl restart ott-api-worker:* 2>/dev/null || true
+
+  green "\n✔ Production deployment complete!"
+}
+
+# ---------------- Diagnostic Doctor / Health Verification ----------------
+doctor() {
+  bold "🩺 NIOXON System & Stack Diagnostic Audit"
+  echo "----------------------------------------------------"
+  
+  [ ! -f "$RUNTIME_ENV" ] && {
+    red "❌ runtime.env missing at $RUNTIME_ENV"
+    exit 1
+  }
+  source "$RUNTIME_ENV"
+
+  local check_pass=true
+
+  # 1. Check Services
+  local services=("nginx" "php8.3-fpm" "mysql" "redis-server" "dnsmasq" "supervisor")
+  for s in "${services[@]}"; do
+    if systemctl is-active --quiet "$s" 2>/dev/null; then
+      green "✔ Service $s is running"
+    else
+      red "✖ Service $s is INACTIVE"
+      check_pass=false
+    fi
+  done
+
+  # 2. Check Database Connection
+  if [ -f /opt/nioxon/config/db.pass ]; then
+    DB_PASS=$(cat /opt/nioxon/config/db.pass)
+    if mysql -unioxplay -p"$DB_PASS" -h 127.0.0.1 nioxplay -e "SELECT 1;" >/dev/null 2>&1; then
+      green "✔ MySQL nioxplay database connection verified"
+    else
+      red "✖ MySQL connection failed with configured credentials"
+      check_pass=false
+    fi
+  fi
+
+  # 3. Check Redis Ping
+  if command -v redis-cli >/dev/null 2>&1; then
+    if [[ "$(redis-cli ping 2>/dev/null)" == "PONG" ]]; then
+      green "✔ Redis responded to PING"
+    else
+      red "✖ Redis ping failed"
+      check_pass=false
+    fi
+  fi
+
+  # 4. Check Nginx Config
+  if nginx -t >/dev/null 2>&1; then
+    green "✔ Nginx configuration syntax valid"
+  else
+    red "✖ Nginx configuration syntax test failed"
+    check_pass=false
+  fi
+
+  # 5. Check SSL Certificates
+  if [ -f "/etc/nginx/ssl/wildcard.${SITE_DOMAIN}.crt" ]; then
+    green "✔ SSL Certificate found for *.${SITE_DOMAIN}"
+  else
+    yellow "⚠️  SSL Certificate not generated yet"
+  fi
+
+  # 6. Check Storage Disk Space
+  local root_avail
+  root_avail=$(df -h / | awk 'NR==2 {print $4}')
+  green "✔ Free disk space on root (/): $root_avail"
+
+  # 7. Check In-Bus Media Paths
+  if [ -d "/opt/nioxon/media/hls" ]; then
+    green "✔ Local HLS media storage exists (/opt/nioxon/media/hls)"
+  else
+    red "✖ Media storage directory missing"
+    check_pass=false
+  fi
+
+  # 8. Check Provisioning Checkpoint State
+  if [ -f "$FAILED_STEP_FILE" ]; then
+    local failed_st
+    failed_st=$(cat "$FAILED_STEP_FILE")
+    red "✖ Unresolved failure recorded on step: $failed_st (Run: sudo nioxon retry or sudo nioxon rollback)"
+    check_pass=false
+  else
+    green "✔ Provisioning state clean (no pending failures)"
+  fi
+
+  echo "----------------------------------------------------"
+  if [ "$check_pass" = "true" ]; then
+    green "🎉 ALL CHECKS PASSED: Server is 100% production ready!"
+  else
+    red "⚠️  Some diagnostic checks failed. Check logs in /opt/nioxon/config/provision.log"
+  fi
+}
+
+# ---------------- Live Status Overview ----------------
+status() {
+  bold "📊 NIOXON Live System Overview"
+  echo "----------------------------------------------------"
+
+  printf "%-22s %s\n" "SERVICE" "STATUS"
+  local services=("nginx" "php8.3-fpm" "mysql" "redis-server" "dnsmasq" "supervisor" "ufw" "NetworkManager")
+  for s in "${services[@]}"; do
+    local state
+    state=$(systemctl is-active "$s" 2>/dev/null || echo "not-installed")
+    if [ "$state" = "active" ]; then
+      printf "%-22s \033[32m● active\033[0m\n" "$s"
+    else
+      printf "%-22s \033[31m● %s\033[0m\n" "$s" "$state"
+    fi
+  done
+
+  echo -e "\n${BOLD}Provisioning State:${NC}"
+  if [ -f "$FAILED_STEP_FILE" ]; then
+    red "● Failed step pending: $(cat "$FAILED_STEP_FILE") (Run: sudo nioxon retry or sudo nioxon rollback)"
+  elif [ -f "$STATE_FILE" ]; then
+    green "● Steps completed: $(wc -l < "$STATE_FILE" | tr -d ' ') steps"
+  fi
+
+  echo -e "\n${BOLD}Supervisor Workers:${NC}"
+  if command -v supervisorctl >/dev/null 2>&1; then
+    supervisorctl status 2>/dev/null || echo "No active supervisor tasks"
+  fi
+
+  echo -e "\n${BOLD}Memory Usage:${NC}"
+  free -h 2>/dev/null || vm_stat 2>/dev/null || true
+
+  echo -e "\n${BOLD}Storage Mounts:${NC}"
+  df -h / /opt/nioxon/media 2>/dev/null || df -h /
+  echo "----------------------------------------------------"
+}
+
+# ---------------- Restart All Stack Services ----------------
+restart_stack() {
+  bold "🔄 Safely restarting all NIOXON services..."
+  systemctl restart redis-server 2>/dev/null || true
+  systemctl restart mysql 2>/dev/null || true
+  systemctl restart php8.3-fpm 2>/dev/null || true
+  systemctl restart nginx 2>/dev/null || true
+  systemctl restart dnsmasq 2>/dev/null || true
+  supervisorctl restart all 2>/dev/null || true
+  green "✔ All services restarted successfully"
+}
+
+# ---------------- View Realtime Logs ----------------
+view_logs() {
+  local target="${1:-api}"
+  case "$target" in
+    api)
+      echo "▶ Streaming Laravel API logs (/var/www/nioxplay/api/storage/logs/laravel.log)..."
+      tail -f -n 50 /var/www/nioxplay/api/storage/logs/laravel.log 2>/dev/null || echo "Log file not created yet."
+      ;;
+    worker)
+      echo "▶ Streaming Queue Worker logs (/var/log/ott-api-worker.log)..."
+      tail -f -n 50 /var/log/ott-api-worker.log 2>/dev/null || echo "Log file not created yet."
+      ;;
+    nginx)
+      echo "▶ Streaming Nginx Error logs (/var/log/nginx/error.log)..."
+      tail -f -n 50 /var/log/nginx/error.log 2>/dev/null || echo "Log file not created yet."
+      ;;
+    health)
+      echo "▶ Streaming API Health Watchdog logs (/var/log/api-health.log)..."
+      tail -f -n 50 /var/log/api-health.log 2>/dev/null || echo "Log file not created yet."
+      ;;
+    cron)
+      echo "▶ Streaming Scheduler logs (/var/log/nioxplay-schedule.log)..."
+      tail -f -n 50 /var/log/nioxplay-schedule.log 2>/dev/null || echo "Log file not created yet."
+      ;;
+    provision)
+      echo "▶ Streaming Provisioning logs ($LOG_FILE)..."
+      tail -f -n 50 "$LOG_FILE" 2>/dev/null || echo "Log file not created yet."
+      ;;
+    *)
+      echo "Unknown log target '$target'. Available: api, worker, nginx, health, cron, provision"
+      ;;
+  esac
+}
+
+# ---------------- Database & Config Backup ----------------
+backup() {
+  bold "💾 Creating NIOXON System & Database Backup..."
+  local backup_dir="/opt/nioxon/backups"
+  local timestamp
+  timestamp=$(date +"%Y%m%d_%H%M%S")
+  mkdir -p "$backup_dir"
+
+  if [ -f /opt/nioxon/config/db.pass ]; then
+    DB_PASS=$(cat /opt/nioxon/config/db.pass)
+    mysqldump -unioxplay -p"$DB_PASS" -h 127.0.0.1 nioxplay 2>/dev/null | gzip > "$backup_dir/db_nioxplay_${timestamp}.sql.gz" || true
+    echo "✔ Database backup saved: $backup_dir/db_nioxplay_${timestamp}.sql.gz"
+  fi
+
+  tar -czf "$backup_dir/config_${timestamp}.tar.gz" -C /opt/nioxon config 2>/dev/null || true
+  echo "✔ Configuration backup saved: $backup_dir/config_${timestamp}.tar.gz"
+  green "✔ Backup completed successfully!"
+}
+
+# ---------------- CLI Command Router ----------------
+ACTION="${1:-}"
+shift || true
+
+case "$ACTION" in
+  setup)          setup "$@" ;;
+  configure)      configure "$@" ;;
+  install)        install "$@" ;;
+  resume)         resume "$@" ;;
+  rollback)       rollback_cmd "$@" ;;
+  retry)          retry_cmd "$@" ;;
+  deploy|update)  deploy "$@" ;;
+  doctor|verify)  doctor ;;
+  status)         status ;;
+  restart)        restart_stack ;;
+  logs)           view_logs "$1" ;;
+  backup)         backup ;;
   *)
-    echo "NIOXON CLI"
-    echo "  nioxon setup [--force|-f]  - Configure and install (resumes unless --force)"
-    echo "  nioxon configure           - Configure settings only"
-    echo "  nioxon install             - Install components (resumes automatically)"
+    bold "NIOXON Server Management CLI (Production Edition)"
+    echo "Usage: nioxon <command> [options]"
+    echo ""
+    echo "Provisioning & Checkpoint Commands:"
+    echo "  setup [--defaults|-y] [--force|-f] [--auto-rollback]  Full setup"
+    echo "  configure [--defaults|-y]                             Configure settings only"
+    echo "  install [--auto-rollback]                             Run provisioner"
+    echo "  resume                                                Resume from last failed step"
+    echo "  retry                                                 Retry the failed step"
+    echo "  rollback [step|all]                                   Rollback specific step or all"
+    echo ""
+    echo "Operations & Maintenance Commands:"
+    echo "  deploy | update                                       Fast production code update"
+    echo "  doctor | verify                                       Run diagnostic audits"
+    echo "  status                                                Display live services dashboard"
+    echo "  restart                                               Safely restart all stack daemons"
+    echo "  logs [api|worker|nginx|health|cron]                   Stream logs"
+    echo "  backup                                                Create compressed DB/config backup"
     ;;
 esac
