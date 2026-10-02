@@ -5,24 +5,48 @@ set -o pipefail
 RUNTIME_ENV="/opt/nioxon/config/runtime.env"
 [ -f "$RUNTIME_ENV" ] && source "$RUNTIME_ENV"
 
-echo "🔌 Configuring Captive Portal HTTP redirection & probe interception..."
+echo "📱 Configuring App-First Gateway, Silent Wi-Fi Probes, and Offline APK Hosting..."
 
-mkdir -p /var/www/captive
+CAPTIVE_DIR="/var/www/captive"
+APK_DIR="/opt/nioxon/media/apk"
 
-# 1. Write High-End Glassmorphic Captive Landing HTML
-cat > /var/www/captive/index.html <<EOF
+mkdir -p "$CAPTIVE_DIR"
+mkdir -p "$APK_DIR"
+
+# Ensure APK directory permissions
+chown -R www-data:www-data "$APK_DIR" 2>/dev/null || true
+chmod -R 775 "$APK_DIR" 2>/dev/null || true
+
+# Look for nioxplay.apk on USB drives or local repo to populate if available
+for d in /media/* /mnt/*; do
+  if [ -f "$d/nioxplay.apk" ]; then
+    echo "📦 Detected nioxplay.apk on USB drive ($d/nioxplay.apk). Copying to $APK_DIR..."
+    cp "$d/nioxplay.apk" "$APK_DIR/nioxplay.apk"
+    chmod 644 "$APK_DIR/nioxplay.apk"
+    break
+  fi
+done
+
+# If no APK exists yet, create an informative placeholder so endpoint is valid
+if [ ! -f "$APK_DIR/nioxplay.apk" ]; then
+  touch "$APK_DIR/nioxplay.apk"
+fi
+
+# 1. High-End Glassmorphic App-First Landing Page
+cat > "$CAPTIVE_DIR/index.html" <<EOF
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Welcome to NioxPlay | In-Bus Media</title>
+  <title>NioxPlay | In-Bus Media Streamer</title>
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <style>
     :root {
       --bg: #070913;
       --card-bg: rgba(255, 255, 255, 0.04);
-      --card-border: rgba(255, 255, 255, 0.1);
+      --card-border: rgba(255, 255, 255, 0.09);
       --accent: linear-gradient(135deg, #6366f1 0%, #ec4899 100%);
+      --accent-alt: linear-gradient(135deg, #10b981 0%, #059669 100%);
       --text: #f9fafb;
       --text-muted: #94a3b8;
     }
@@ -58,7 +82,7 @@ cat > /var/www/captive/index.html <<EOF
       border: 1px solid var(--card-border);
       backdrop-filter: blur(24px);
       -webkit-backdrop-filter: blur(24px);
-      padding: 2.5rem 2rem;
+      padding: 2.25rem 1.75rem;
       border-radius: 24px;
       text-align: center;
       max-width: 440px;
@@ -67,7 +91,9 @@ cat > /var/www/captive/index.html <<EOF
       z-index: 2;
     }
     .badge {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
       padding: 0.35rem 0.85rem;
       background: rgba(99, 102, 241, 0.15);
       border: 1px solid rgba(99, 102, 241, 0.3);
@@ -78,83 +104,150 @@ cat > /var/www/captive/index.html <<EOF
       letter-spacing: 0.5px;
       margin-bottom: 1.25rem;
     }
+    .badge-dot {
+      width: 6px;
+      height: 6px;
+      background: #10b981;
+      border-radius: 50%;
+      box-shadow: 0 0 8px #10b981;
+    }
     .logo {
-      font-size: 3.5rem;
-      margin-bottom: 1rem;
+      font-size: 3.25rem;
+      margin-bottom: 0.75rem;
       display: inline-block;
     }
     h1 {
       font-size: 1.85rem;
       font-weight: 800;
       line-height: 1.2;
-      margin-bottom: 0.75rem;
+      margin-bottom: 0.5rem;
       background: var(--accent);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
     p {
       color: var(--text-muted);
-      font-size: 0.95rem;
+      font-size: 0.92rem;
       line-height: 1.5;
-      margin-bottom: 2rem;
+      margin-bottom: 1.75rem;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
     }
     .btn {
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 0.5rem;
-      background: var(--accent);
+      gap: 0.6rem;
       color: #fff;
       text-decoration: none;
       font-weight: 700;
-      font-size: 1.05rem;
-      padding: 0.95rem 1.5rem;
+      font-size: 1.02rem;
+      padding: 0.95rem 1.25rem;
       border-radius: 14px;
       transition: all 0.25s ease;
-      box-shadow: 0 8px 20px -4px rgba(236, 72, 153, 0.4);
       border: none;
       cursor: pointer;
       width: 100%;
     }
-    .btn:hover {
+    .btn-primary {
+      background: var(--accent);
+      box-shadow: 0 8px 20px -4px rgba(236, 72, 153, 0.4);
+    }
+    .btn-primary:hover {
       transform: translateY(-2px);
       box-shadow: 0 12px 25px -4px rgba(236, 72, 153, 0.6);
       opacity: 0.95;
     }
-    .footer-note {
-      margin-top: 1.5rem;
-      font-size: 0.78rem;
-      color: #64748b;
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #e2e8f0;
     }
-    .ca-link {
+    .btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.1);
+      transform: translateY(-2px);
+    }
+    .btn-subtext {
+      font-size: 0.75rem;
+      font-weight: 400;
+      opacity: 0.85;
+      display: block;
+      margin-top: 0.15rem;
+    }
+    .chips {
+      display: flex;
+      justify-content: center;
+      gap: 0.5rem;
+      margin: 1.5rem 0 1.25rem;
+    }
+    .chip {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 0.3rem 0.65rem;
+      border-radius: 8px;
+      font-size: 0.72rem;
+      color: #cbd5e1;
+    }
+    .footer-note {
+      font-size: 0.76rem;
+      color: #64748b;
+      margin-top: 1rem;
+    }
+    .footer-note a {
       color: #94a3b8;
       text-decoration: underline;
-      display: inline-block;
-      margin-top: 0.5rem;
-      font-size: 0.75rem;
     }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">🚌 FREE IN-BUS WI-FI ENTERTAINMENT</div>
+    <div class="badge">
+      <span class="badge-dot"></span> IN-BUS MEDIA EDGE NODE
+    </div>
     <div class="logo">🎬</div>
-    <h1>Welcome to NioxPlay</h1>
-    <p>Stream high-definition movies, music, and shows directly from the on-board server with <strong>zero mobile data</strong> and <strong>zero buffering</strong>.</p>
-    <a href="http://${SITE_DOMAIN}" class="btn">
-      <span>▶</span> Start Streaming Now
-    </a>
+    <h1>NioxPlay In-Bus</h1>
+    <p>Stream high-definition movies, music, and shows with <strong>zero mobile data</strong> and <strong>zero buffering</strong>.</p>
+    
+    <div class="actions">
+      <!-- Direct Offline APK Download for Android users -->
+      <a href="/nioxplay.apk" class="btn btn-primary" download="nioxplay.apk">
+        <span>🤖</span>
+        <div>
+          <div>Download Android App</div>
+          <span class="btn-subtext">Fastest experience • Offline APK</span>
+        </div>
+      </a>
+
+      <!-- Instant Web Player for iOS / Laptops / Browser users -->
+      <a href="http://${SITE_DOMAIN}" class="btn btn-secondary">
+        <span>🌐</span>
+        <div>
+          <div>Open Web Player</div>
+          <span class="btn-subtext">iPhone, iPad & Browser</span>
+        </div>
+      </a>
+    </div>
+
+    <div class="chips">
+      <div class="chip">⚡ 0% Mobile Data</div>
+      <div class="chip">🚀 Zero Buffering</div>
+      <div class="chip">🍿 100% Free</div>
+    </div>
+
     <div class="footer-note">
-      Connected to NIOXON Edge Node • No Internet Required
+      Already connected to in-bus Wi-Fi
       <br>
-      <a href="/ca.crt" class="ca-link">Download Security Certificate</a>
+      <a href="/ca.crt">Install Root CA Certificate</a>
     </div>
   </div>
 </body>
 </html>
 EOF
 
-# 2. Setup Captive Site Server Block in Nginx
+# 2. Setup Nginx Virtual Host for Default Port 80 & Probe Handling
 cat > /etc/nginx/sites-available/captive <<EOF
 server {
     listen 80 default_server;
@@ -163,44 +256,68 @@ server {
     root /var/www/captive;
     index index.html;
 
-    # Expose root CA certificate for optional browser installation
+    # =========================================================================
+    # 🔇 SILENT WI-FI CONNECTIVITY PROBES (Stops intrusive Android CNA popups)
+    # =========================================================================
+    
+    # Android & ChromeOS: Respond with 204 No Content so OS stays connected silently
+    # without displaying "Sign in to network" or blocking the Android app's sockets.
+    location = /generate_204 {
+        return 204;
+    }
+    location = /gen_204 {
+        return 204;
+    }
+    location = /check_network_status.txt {
+        return 204;
+    }
+
+    # Microsoft Windows NCSI: Return expected text so Windows detects network readiness
+    location = /connecttest.txt {
+        default_type text/plain;
+        return 200 "Microsoft Connect Test\n";
+    }
+    location = /ncsi.txt {
+        default_type text/plain;
+        return 200 "Microsoft NCSI\n";
+    }
+
+    # Apple iOS & macOS CNA Probes: Return standard Success body so iPhones stay connected
+    location = /hotspot-detect.html {
+        default_type text/html;
+        return 200 '<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>';
+    }
+    location = /library/test/success.html {
+        default_type text/html;
+        return 200 '<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>';
+    }
+
+    # =========================================================================
+    # 📦 DIRECT OFFLINE ANDROID APK DOWNLOAD
+    # =========================================================================
+    location = /nioxplay.apk {
+        alias /opt/nioxon/media/apk/nioxplay.apk;
+        default_type application/vnd.android.package-archive;
+        add_header Content-Disposition 'attachment; filename="nioxplay.apk"';
+        add_header Cache-Control "no-cache, must-revalidate";
+        sendfile on;
+        tcp_nopush on;
+    }
+
+    location /apk/ {
+        alias /opt/nioxon/media/apk/;
+        default_type application/vnd.android.package-archive;
+        autoindex off;
+    }
+
+    # Root CA certificate endpoint for optional installation
     location = /ca.crt {
         alias /var/www/captive/ca.crt;
         default_type application/x-x509-ca-cert;
         add_header Content-Disposition 'attachment; filename="NioxonCA.crt"';
     }
 
-    # Intercept Apple iOS & macOS captive network assistant probes
-    location = /hotspot-detect.html {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-    location = /library/test/success.html {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-
-    # Intercept Android & ChromeOS captive network probes
-    location = /generate_204 {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-    location = /gen_204 {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-    location = /canonical.html {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-    location = /check_network_status.txt {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-
-    # Intercept Microsoft Windows NCSI probes
-    location = /connecttest.txt {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-    location = /ncsi.txt {
-        return 302 http://${SITE_DOMAIN}/;
-    }
-
-    # Default fallback: serve landing page
+    # Fallback to App Download & Web Stream landing page
     location / {
         try_files \$uri \$uri/ /index.html;
     }
@@ -213,4 +330,4 @@ rm -f /etc/nginx/sites-enabled/default
 
 nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
 
-echo "✔ Captive portal HTTP redirection configured"
+echo "✔ App-First gateway, silent 204 probes, and /nioxplay.apk hosting configured successfully"

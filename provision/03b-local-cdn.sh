@@ -14,6 +14,7 @@ mkdir -p "$MEDIA_BASE/hls/shows"
 mkdir -p "$MEDIA_BASE/hls/masala"
 mkdir -p "$MEDIA_BASE/hls/ads"
 mkdir -p "$MEDIA_BASE/hls/creators"
+mkdir -p "$MEDIA_BASE/apk"
 
 # Ensure web server ownership
 chown -R www-data:www-data "$MEDIA_BASE" 2>/dev/null || true

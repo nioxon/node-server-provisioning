@@ -137,6 +137,15 @@ server {
         expires -1;
     }
 
+    # Direct Offline Android APK Download Endpoint
+    location = /nioxplay.apk {
+        alias /opt/nioxon/media/apk/nioxplay.apk;
+        default_type application/vnd.android.package-archive;
+        add_header Content-Disposition 'attachment; filename="nioxplay.apk"';
+        add_header Cache-Control "no-cache, must-revalidate";
+        sendfile on;
+    }
+
     # SPA Fallback Routing
     location / {
         try_files \$uri \$uri/ /index.html;

@@ -25,7 +25,7 @@ graph TD
     B --> D[Phase 2: In-Bus Network & Applications]
     D --> D1[10-lan: Static Netplan IP]
     D --> D2[11-dns: Dnsmasq Captive DNS/DHCP]
-    D --> D3[12-redirect: Captive Probes & Portal]
+    D --> D3[12-redirect: App-First Gateway & Offline APK Host]
     D --> D4[13-ott-api: Private Laravel API & Cron]
     D --> D5[14-niox-play: Vite Vue SPA & Caching]
     D --> D6[15-monitoring: Self-Healing Watchdog]
@@ -46,7 +46,10 @@ graph TD
   * Seamless `systemd-resolved` port 53 conflict resolution.
   * Wildcard DNS mapping routes client traffic directly to the local server IP.
   * Local DHCP server providing passenger IP pools (`192.168.1.50` - `192.168.1.220`).
-* **Captive Portal & Probe Interception (`12-redirect`)**: Intercepts iOS CNA (`hotspot-detect.html`), Android (`generate_204`), and Windows NCSI (`ncsi.txt`), seamlessly presenting an ultra-fast glassmorphic landing page with instant streaming redirects.
+* **App-First Gateway & Offline APK Host (`12-redirect`)**:
+  * **Silent Connectivity Probes**: Responds to Android/ChromeOS `/generate_204` with **HTTP 204 No Content**, preventing intrusive OS "Sign in to network" popups and ensuring the Android app immediately auto-detects the in-bus edge server.
+  * **Offline Android APK Hosting**: Distributes `/nioxplay.apk` from `/opt/nioxon/media/apk/` at high local Wi-Fi speeds without requiring internet or Google Play.
+  * **Fallback Web Player**: Serves a clean glassmorphic landing page allowing iPhone, iPad, and laptop users to stream directly via web browser on `http://nioxplay.lan`.
 
 ### 3. Edge Applications & Maintenance (Phase 2)
 * **Laravel Backend API (`13-ott-api`)**:
