@@ -10,40 +10,38 @@ echo "🌐 Configuring Captive DNS & DHCP (Dnsmasq)..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y -q dnsmasq
 
-# 1. Resolve port 53 conflict with systemd-resolved if present
-if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-  echo "🔧 Adjusting systemd-resolved to prevent port 53 collision..."
-  mkdir -p /etc/systemd/resolved.conf.d
-  cat > /etc/systemd/resolved.conf.d/nioxon-dns.conf <<'EOF'
-[Resolve]
-DNSStubListener=no
-EOF
+# 1. Keep systemd-resolved active for the server's own WAN DNS (USB Wi-Fi),
+#    and clean up any legacy nioxon-dns override that disabled stub listener.
+if [ -f /etc/systemd/resolved.conf.d/nioxon-dns.conf ]; then
+  rm -f /etc/systemd/resolved.conf.d/nioxon-dns.conf
   systemctl restart systemd-resolved 2>/dev/null || true
 fi
 
-# 2. Write Dnsmasq Configuration
+# Prevent dnsmasq's Debian/Ubuntu init script from hijacking host /etc/resolv.conf
+if [ -f /etc/default/dnsmasq ] && ! grep -q '^DNSMASQ_EXCEPT=' /etc/default/dnsmasq 2>/dev/null; then
+  echo 'DNSMASQ_EXCEPT="lo"' >> /etc/default/dnsmasq
+fi
+
+# 2. Write Dnsmasq Configuration (bound ONLY to LAN_IFACE / LAN_IP so host WAN DNS stays intact)
 mkdir -p /etc/dnsmasq.d
 
 cat > /etc/dnsmasq.d/nioxon.conf <<EOF
-# NIOXON In-Bus Local Captive DNS
+# NIOXON In-Bus Local Captive DNS (EAP225 LAN only)
 interface=${LAN_IFACE}
-bind-interfaces
-listen-address=${LAN_IP},127.0.0.1
+except-interface=lo
+bind-dynamic
+listen-address=${LAN_IP}
 
 no-resolv
 domain-needed
 bogus-priv
-
-# Upstream DNS servers for external gateway connectivity
-server=1.1.1.1
-server=8.8.8.8
 
 # Explicit Local Hostname Resolvers
 address=/${SITE_DOMAIN}/${LAN_IP}
 address=/api.${SITE_DOMAIN}/${LAN_IP}
 address=/ott-api.test/${LAN_IP}
 
-# Captive Portal Wildcard: Routes all other domains to local box
+# Captive Portal Wildcard: Keeps passenger devices local-only on the edge box
 address=/#/${LAN_IP}
 EOF
 

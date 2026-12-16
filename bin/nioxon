@@ -408,6 +408,8 @@ configure() {
     LAN_IP="192.168.1.2"
     LAN_NETMASK="24"
     ENABLE_DHCP="true"
+    WIFI_SSID="${WIFI_SSID:-}"
+    WIFI_PASSWORD="${WIFI_PASSWORD:-}"
     APP_SOURCE_TYPE="git"
     API_SOURCE_VALUE="https://github.com/nioxon/nioxplay-app-ott-api"
     FRONTEND_SOURCE_VALUE="https://github.com/nioxon/niox-play"
@@ -428,7 +430,7 @@ configure() {
     read -p "Domain [nioxplay.lan]: " SITE_DOMAIN
     SITE_DOMAIN=${SITE_DOMAIN:-nioxplay.lan}
 
-    read -p "LAN interface [$LAN_IFACE]: " IN_LAN
+    read -p "LAN interface (to TP-Link EAP225) [$LAN_IFACE]: " IN_LAN
     LAN_IFACE=${IN_LAN:-$LAN_IFACE}
 
     read -p "LAN IP [192.168.1.2]: " LAN_IP
@@ -443,6 +445,19 @@ configure() {
       ENABLE_DHCP="true"
     else
       ENABLE_DHCP="false"
+    fi
+
+    read -p "USB Wi-Fi WAN interface (internet, optional) [$WIFI_IFACE]: " IN_WIFI
+    WIFI_IFACE=${IN_WIFI:-$WIFI_IFACE}
+
+    WIFI_SSID=""
+    WIFI_PASSWORD=""
+    if [ -n "$WIFI_IFACE" ]; then
+      read -p "USB Wi-Fi SSID (leave blank to configure later via nmcli): " WIFI_SSID
+      if [ -n "$WIFI_SSID" ]; then
+        read -sp "USB Wi-Fi Password (hidden, blank if open): " WIFI_PASSWORD
+        echo ""
+      fi
     fi
 
     read -p "App deployment source (usb/git/local) [git]: " APP_SOURCE_TYPE
@@ -479,6 +494,8 @@ LAN_IFACE=$LAN_IFACE
 LAN_IP=$LAN_IP
 LAN_NETMASK=$LAN_NETMASK
 WIFI_IFACE=$WIFI_IFACE
+$(printf 'WIFI_SSID=%q\n' "${WIFI_SSID:-}")
+$(printf 'WIFI_PASSWORD=%q\n' "${WIFI_PASSWORD:-}")
 ENABLE_DHCP=$ENABLE_DHCP
 APP_SOURCE_TYPE=$APP_SOURCE_TYPE
 API_SOURCE_VALUE=$API_SOURCE_VALUE
@@ -713,7 +730,35 @@ doctor() {
     check_pass=false
   fi
 
-  # 8. Check Provisioning Checkpoint State
+  # 8. Check Network Split (EAP225 LAN Isolation + USB Wi-Fi WAN)
+  if [ -f /proc/sys/net/ipv4/ip_forward ]; then
+    local ip_fwd
+    ip_fwd=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo "")
+    if [ "$ip_fwd" = "0" ]; then
+      green "✔ Passenger LAN isolated (ip_forward=0; USB Wi-Fi is server-only)"
+    else
+      yellow "⚠️  net.ipv4.ip_forward is '$ip_fwd' (expected 0 to keep passengers offline)"
+    fi
+  fi
+
+  if [ -n "${WIFI_IFACE:-}" ] && command -v ip >/dev/null 2>&1; then
+    local wan_ip lan_prefix wan_prefix
+    wan_ip=$(ip -4 -o addr show dev "$WIFI_IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+    if [ -n "$wan_ip" ]; then
+      lan_prefix=$(echo "${LAN_IP:-}" | cut -d. -f1-3)
+      wan_prefix=$(echo "$wan_ip" | cut -d. -f1-3)
+      if [ "$lan_prefix" = "$wan_prefix" ]; then
+        red "✖ Subnet conflict: $WIFI_IFACE ($wan_ip) overlaps with $LAN_IFACE ($LAN_IP/$LAN_NETMASK)"
+        check_pass=false
+      else
+        green "✔ USB Wi-Fi WAN ($WIFI_IFACE) online at $wan_ip (no subnet overlap)"
+      fi
+    else
+      yellow "ℹ️  USB Wi-Fi WAN ($WIFI_IFACE) has no IPv4 address currently"
+    fi
+  fi
+
+  # 9. Check Provisioning Checkpoint State
   if [ -f "$FAILED_STEP_FILE" ]; then
     local failed_st
     failed_st=$(cat "$FAILED_STEP_FILE")
@@ -833,12 +878,61 @@ backup() {
   green "✔ Backup completed successfully!"
 }
 
+# ---------------- Local Web Setup & Management UI ----------------
+start_ui() {
+  local bind_ip="127.0.0.1"
+  local port="9090"
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --lan)
+        [ -f "$RUNTIME_ENV" ] && source "$RUNTIME_ENV"
+        bind_ip="${LAN_IP:-192.168.1.2}"
+        ;;
+      --bind)
+        shift
+        bind_ip="${1:-127.0.0.1}"
+        ;;
+      --port)
+        shift
+        port="${1:-9090}"
+        ;;
+      *)
+        yellow "Unknown option '$1'. Usage: nioxon ui [--lan] [--bind IP] [--port PORT]"
+        exit 1
+        ;;
+    esac
+    shift || true
+  done
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    red "❌ python3 is required for 'nioxon ui'. Install with: sudo apt-get install -y python3"
+    exit 1
+  fi
+
+  local ui_script="$BASE_DIR/ui/server.py"
+  if [ ! -f "$ui_script" ]; then
+    red "❌ Web UI server not found at $ui_script"
+    exit 1
+  fi
+
+  if [ "$bind_ip" != "127.0.0.1" ]; then
+    yellow "ℹ️  Binding Web UI to LAN IP $bind_ip (never exposed on 0.0.0.0 / WAN)."
+    yellow "   If UFW is active on LAN, ensure port $port/tcp is allowed from LAN_IFACE if needed."
+  else
+    yellow "ℹ️  Tip: Use 'sudo nioxon ui --lan' to open from a laptop on the EAP225 LAN, or SSH tunnel port $port."
+  fi
+
+  NIOXON_BASE_DIR="$BASE_DIR" exec python3 "$ui_script" --bind "$bind_ip" --port "$port"
+}
+
 # ---------------- CLI Command Router ----------------
 ACTION="${1:-}"
 shift || true
 
 case "$ACTION" in
   setup)          setup "$@" ;;
+  ui)             start_ui "$@" ;;
   configure)      configure "$@" ;;
   install)        install "$@" ;;
   resume)         resume "$@" ;;
@@ -855,6 +949,7 @@ case "$ACTION" in
     echo "Usage: nioxon <command> [options]"
     echo ""
     echo "Provisioning & Checkpoint Commands:"
+    echo "  ui [--lan] [--port 9090]                              Launch local Web Setup & Control UI"
     echo "  setup [--defaults|-y] [--force|-f] [--auto-rollback]  Full setup"
     echo "  configure [--defaults|-y]                             Configure settings only"
     echo "  install [--auto-rollback]                             Run provisioner"

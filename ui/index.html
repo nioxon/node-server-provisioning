@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NIOXON Edge Server Setup &amp; Control</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Login View -->
+    <section id="login-view" class="login-wrapper">
+      <div class="card login-card">
+        <div class="badge">IN-BUS EDGE PROVISIONER</div>
+        <h1>NIOXON Control UI</h1>
+        <p class="muted">Enter the one-time Setup PIN shown in your terminal to configure EAP225 LAN, USB Wi-Fi, and provisioning.</p>
+        <form id="login-form" class="stack-md">
+          <label class="field">
+            <span>Setup PIN</span>
+            <input id="pin-input" type="password" autocomplete="current-password" required placeholder="Paste Setup PIN">
+          </label>
+          <div id="login-error" class="alert alert-error hidden"></div>
+          <button type="submit" class="btn btn-primary">Unlock Setup UI</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Main Authenticated View -->
+    <div id="main-view" class="hidden">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <div>
+            <strong>NIOXON Edge Box</strong>
+            <span id="header-domain" class="muted small">nioxplay.lan</span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="job-pill" class="pill pill-neutral">Idle</span>
+          <button id="logout-btn" type="button" class="btn btn-ghost btn-sm">Lock / Logout</button>
+        </div>
+      </header>
+
+      <nav class="tabs" aria-label="Primary sections">
+        <button type="button" class="tab active" data-tab="setup">1. Setup Wizard</button>
+        <button type="button" class="tab" data-tab="installer">2. Installer &amp; Logs</button>
+        <button type="button" class="tab" data-tab="dashboard">3. Status &amp; Tools</button>
+        <button type="button" class="tab" data-tab="guide">4. EAP225 Guide</button>
+      </nav>
+
+      <div id="global-toast" class="alert hidden" role="status"></div>
+
+      <!-- Tab 1: Setup Wizard -->
+      <section id="tab-setup" class="tab-panel">
+        <form id="config-form" class="grid-2">
+          <!-- Card 1: EAP225 LAN -->
+          <div class="card">
+            <div class="card-header">
+              <h2>1. Passenger LAN (TP-Link EAP225)</h2>
+              <button id="refresh-net-btn" type="button" class="btn btn-ghost btn-sm">Refresh Ports</button>
+            </div>
+            <p class="muted small">Ethernet port connected to your EAP225 PoE injector. Passengers get local-only access here.</p>
+
+            <div class="stack-sm">
+              <label class="field">
+                <span>Ethernet Interface (LAN_IFACE)</span>
+                <select id="lan-iface" required></select>
+              </label>
+
+              <div class="row-2">
+                <label class="field">
+                  <span>Server LAN IP</span>
+                  <input id="lan-ip" type="text" value="192.168.1.2" required>
+                </label>
+                <label class="field">
+                  <span>Subnet CIDR</span>
+                  <input id="lan-netmask" type="number" min="8" max="30" value="24" required>
+                </label>
+              </div>
+
+              <label class="checkbox-row">
+                <input id="enable-dhcp" type="checkbox" checked>
+                <span>Enable Dnsmasq DHCP Server (.50 – .220) for EAP225 &amp; passengers</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Card 2: USB Wi-Fi WAN -->
+          <div class="card">
+            <div class="card-header">
+              <h2>2. USB Wi-Fi Internet (Server-Only)</h2>
+              <button id="scan-wifi-btn" type="button" class="btn btn-secondary btn-sm">Scan Wi-Fi</button>
+            </div>
+            <p class="muted small">Used only by the server for cloud sync, updates, and NTP. Avoid 192.168.1.x hotspots.</p>
+
+            <div class="stack-sm">
+              <label class="field">
+                <span>USB Wi-Fi Adapter (WIFI_IFACE)</span>
+                <select id="wifi-iface"></select>
+              </label>
+
+              <div id="wifi-scan-results" class="wifi-list hidden"></div>
+
+              <label class="field">
+                <span>Wi-Fi Hotspot / Router SSID</span>
+                <input id="wifi-ssid" type="text" maxlength="32" placeholder="Select from scan or type SSID">
+              </label>
+
+              <label class="field">
+                <span>Wi-Fi Password <span id="wifi-pass-status" class="badge-inline hidden">Saved</span></span>
+                <input id="wifi-password" type="password" maxlength="63" placeholder="Leave blank to keep existing or open Wi-Fi">
+              </label>
+
+              <div class="row-actions">
+                <button id="test-wifi-btn" type="button" class="btn btn-ghost btn-sm">Check Internet &amp; Subnet</button>
+                <span id="wifi-test-result" class="small muted"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 3: App & Media Source -->
+          <div class="card span-2">
+            <h2>3. Portal Domain &amp; App Deployment Source</h2>
+            <div class="grid-3">
+              <label class="field">
+                <span>Project Name</span>
+                <input id="project-name" type="text" value="nioxon" required>
+              </label>
+              <label class="field">
+                <span>Local Portal Domain</span>
+                <input id="site-domain" type="text" value="nioxplay.lan" required>
+              </label>
+              <label class="field">
+                <span>Deployment Source</span>
+                <select id="app-source-type">
+                  <option value="git">Git Repository (via USB Wi-Fi)</option>
+                  <option value="usb">USB Drive Package</option>
+                  <option value="local">Local Directory</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid-2 mt-sm">
+              <label class="field">
+                <span>OTT API Repo / Path</span>
+                <input id="api-source" type="text" value="https://github.com/nioxon/nioxplay-app-ott-api">
+              </label>
+              <label class="field">
+                <span>NioxPlay Frontend Repo / Path</span>
+                <input id="frontend-source" type="text" value="https://github.com/nioxon/niox-play">
+              </label>
+            </div>
+
+            <label class="field mt-sm" id="pat-field">
+              <span>GitHub Personal Access Token (optional) <span id="pat-status" class="badge-inline hidden">Saved</span></span>
+              <input id="github-pat" type="password" placeholder="Leave blank to keep existing token or load from USB">
+            </label>
+
+            <div class="wizard-footer">
+              <button type="submit" class="btn btn-secondary">Save Configuration</button>
+              <button id="save-and-install-btn" type="button" class="btn btn-primary">Save &amp; Start Full Provisioning</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab 2: Installer & Logs -->
+      <section id="tab-installer" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Provisioning Progress</h2>
+              <p id="progress-summary" class="muted small">0 / 18 steps completed</p>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-primary btn-sm action-btn" data-action="install">Run Install</button>
+              <button type="button" class="btn btn-secondary btn-sm action-btn" data-action="resume">Resume</button>
+              <button type="button" class="btn btn-secondary btn-sm action-btn" data-action="retry">Retry Failed</button>
+              <button type="button" class="btn btn-ghost btn-sm action-btn" data-action="rollback_last">Rollback Last</button>
+              <button id="rollback-all-btn" type="button" class="btn btn-danger btn-sm">Rollback All</button>
+            </div>
+          </div>
+
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+
+          <div id="steps-grid" class="steps-grid"></div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <h2>Live Output &amp; Provisioning Log</h2>
+            <button id="refresh-status-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
+          </div>
+          <pre id="log-viewer" class="log-box">Waiting for logs...</pre>
+        </div>
+      </section>
+
+      <!-- Tab 3: Status & Tools -->
+      <section id="tab-dashboard" class="tab-panel hidden">
+        <div class="grid-3">
+          <div class="card stat-card">
+            <span class="muted small">Passenger Isolation</span>
+            <strong id="stat-isolation">--</strong>
+          </div>
+          <div class="card stat-card">
+            <span class="muted small">Root Disk Free</span>
+            <strong id="stat-disk">--</strong>
+          </div>
+          <div class="card stat-card">
+            <span class="muted small">Memory Usage</span>
+            <strong id="stat-mem">--</strong>
+          </div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <h2>Stack Services</h2>
+            <div class="row-actions">
+              <button type="button" class="btn btn-primary btn-sm action-btn" data-action="doctor">Run Doctor</button>
+              <button type="button" class="btn btn-secondary btn-sm action-btn" data-action="deploy">Deploy Update</button>
+              <button type="button" class="btn btn-ghost btn-sm action-btn" data-action="restart">Restart Stack</button>
+              <button type="button" class="btn btn-ghost btn-sm action-btn" data-action="backup">Backup DB</button>
+            </div>
+          </div>
+          <div id="services-grid" class="services-grid"></div>
+        </div>
+      </section>
+
+      <!-- Tab 4: EAP225 Guide -->
+      <section id="tab-guide" class="tab-panel hidden">
+        <div class="card">
+          <h2>TP-Link EAP225 Indoor + USB Wi-Fi Field Checklist</h2>
+          <ol class="guide-list">
+            <li><strong>Wiring:</strong> Connect the server's Ethernet port (<code>LAN_IFACE</code>) to the PoE injector's <em>LAN</em> port, and the <em>PoE</em> port to the TP-Link EAP225 Indoor. Plug the USB Wi-Fi adapter into the server for internet.</li>
+            <li><strong>EAP225 Management IP:</strong> In the EAP225 web UI (default fallback <code>192.168.0.254</code>), set a static IP of <code>192.168.1.10</code>, mask <code>255.255.255.0</code>, gateway <code>192.168.1.2</code>.</li>
+            <li><strong>EAP225 Wireless Settings:</strong> Set your bus Wi-Fi SSID (e.g. <code>NioxPlay-Bus</code>), keep AP DHCP disabled, and enable <strong>Client Isolation / Guest Network</strong> so passengers only reach <code>192.168.1.2</code>.</li>
+            <li><strong>USB Wi-Fi Subnet Rule:</strong> Make sure the upstream hotspot/router does <strong>not</strong> use <code>192.168.1.x</code> (use <code>192.168.0.x</code>, <code>192.168.43.x</code>, <code>172.20.10.x</code>, or <code>10.x.x.x</code>).</li>
+            <li><strong>Data Protection:</strong> <code>net.ipv4.ip_forward = 0</code> and captive DNS keep passenger phones local-only—only the server uses the USB Wi-Fi internet for cloud sync and updates.</li>
+          </ol>
+        </div>
+      </section>
+    </div>
+
+    <!-- Custom In-Page Confirmation Modal (replaces native confirm()) -->
+    <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="card modal-card">
+        <h3 id="modal-title">Confirm Action</h3>
+        <p id="modal-body" class="muted"></p>
+        <div class="row-actions modal-actions">
+          <button id="modal-cancel" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="modal-confirm" type="button" class="btn btn-danger">Confirm</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

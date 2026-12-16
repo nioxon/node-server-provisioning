@@ -65,7 +65,7 @@ wait_for_apt_lock
 apt-get update -y -q || true
 wait_for_apt_lock
 apt-get install -y -q --no-install-recommends \
-  git curl ca-certificates rsync unzip zip tar procps lsof net-tools ufw
+  git curl ca-certificates rsync unzip zip tar procps lsof net-tools ufw python3
 
 # 4. Source Files Detection & Deployment to /opt/nioxon
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -111,6 +111,11 @@ fi
 
 chmod -R 755 "$TARGET_DIR/bin"
 chmod -R 755 "$TARGET_DIR/provision"
+if [ -d "$TARGET_DIR/ui" ]; then
+  chmod 755 "$TARGET_DIR/ui"
+  chmod 644 "$TARGET_DIR/ui/"* 2>/dev/null || true
+  chmod 755 "$TARGET_DIR/ui/server.py" 2>/dev/null || true
+fi
 mkdir -p "$TARGET_DIR/config"
 chmod 750 "$TARGET_DIR/config"
 
@@ -134,6 +139,7 @@ fi
 echo -e "\n${BOLD}${GREEN}✔ NIOXON CLI & HLS Packager successfully installed!${NC}"
 echo -e "----------------------------------------------------"
 echo -e "Available commands:"
+echo -e "  ${BOLD}sudo nioxon ui${NC}         → Launch Web Setup & Management UI (easiest)"
 echo -e "  ${BOLD}sudo nioxon setup${NC}      → Full interactive configuration & installation"
 echo -e "  ${BOLD}sudo nioxon setup -y${NC}   → Unattended deployment using automated defaults"
 echo -e "  ${BOLD}sudo nioxon deploy${NC}     → Fast production code update (API + Frontend)"
