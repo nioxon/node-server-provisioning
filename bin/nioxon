@@ -926,6 +926,29 @@ start_ui() {
   NIOXON_BASE_DIR="$BASE_DIR" exec python3 "$ui_script" --bind "$bind_ip" --port "$port"
 }
 
+link_bus() {
+  local code="${1:-}"
+  local cloud="${2:-https://master-api.nioxon.cloud}"
+  local api_dir="/var/www/nioxplay/api"
+
+  if [ -z "$code" ]; then
+    red "❌ Usage: sudo nioxon link-bus <ACTIVATION_CODE> [CLOUD_API_URL]"
+    exit 1
+  fi
+
+  if [ ! -f "${api_dir}/artisan" ]; then
+    red "❌ Local edge API not installed at ${api_dir}. Run provisioning first."
+    exit 1
+  fi
+
+  bold "🔗 Linking in-bus edge server with key ${code}..."
+  if id "www-data" &>/dev/null; then
+    sudo -u www-data php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud"
+  else
+    php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud"
+  fi
+}
+
 # ---------------- CLI Command Router ----------------
 ACTION="${1:-}"
 shift || true
@@ -939,6 +962,7 @@ case "$ACTION" in
   rollback)       rollback_cmd "$@" ;;
   retry)          retry_cmd "$@" ;;
   deploy|update)  deploy "$@" ;;
+  link-bus)       link_bus "$@" ;;
   doctor|verify)  doctor ;;
   status)         status ;;
   restart)        restart_stack ;;

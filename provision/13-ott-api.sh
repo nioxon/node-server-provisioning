@@ -127,6 +127,8 @@ set_env "APP_NAME" "NioxPlay-API"
 set_env "APP_ENV" "production"
 set_env "APP_DEBUG" "false"
 set_env "APP_URL" "http://api.$SITE_DOMAIN"
+set_env "IS_BUS_SERVER" "true"
+set_env "EDGE_LAN_IP" "${LAN_IP:-192.168.1.2}"
 
 set_env "DB_CONNECTION" "mysql"
 set_env "DB_HOST" "127.0.0.1"
