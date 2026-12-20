@@ -3,7 +3,9 @@ set -e
 set -o pipefail
 
 RUNTIME_ENV="/opt/nioxon/config/runtime.env"
+ENV_GITHUB_PAT="${GITHUB_PAT:-}"
 [ -f "$RUNTIME_ENV" ] && source "$RUNTIME_ENV"
+GITHUB_PAT="${GITHUB_PAT:-$ENV_GITHUB_PAT}"
 
 echo "▶ Setting up NioxPlay OTT API (Laravel Production Backend)..."
 
@@ -13,7 +15,7 @@ mkdir -p /var/www/nioxplay
 get_git_clone_url() {
   local raw_url="$1"
   local token="$2"
-  if [ -n "$token" ]; then
+  if [ -n "$token" ] && [[ "$raw_url" == https://* ]] && [[ "$raw_url" != *"@"* ]]; then
     local clean_url="${raw_url#https://}"
     echo "https://x-access-token:${token}@${clean_url}"
   else
@@ -25,12 +27,20 @@ get_git_clone_url() {
 # 0. Fetch / Update Codebase
 # ------------------------------------------------------------------------------
 if [ "$APP_SOURCE_TYPE" = "git" ]; then
+  if [ -z "$GITHUB_PAT" ] && [[ "$API_SOURCE_VALUE" == https://github.com/* ]] && [[ "$API_SOURCE_VALUE" != *"@"* ]] && [ ! -f /root/.git-credentials ]; then
+    echo "❌ GitHub authentication required: $API_SOURCE_VALUE is a private repository, and GITHUB_PAT is empty in $RUNTIME_ENV."
+    echo "   Fix this using any option below, then run 'sudo nioxon retry':"
+    echo "     1) Web UI: Enter your GitHub Personal Access Token (PAT) and save config"
+    echo "     2) CLI:    Run 'sudo nioxon configure' and paste your GitHub PAT"
+    echo "     3) Direct: Add GITHUB_PAT=\"ghp_...\" to $RUNTIME_ENV"
+    exit 1
+  fi
   CLONE_URL=$(get_git_clone_url "$API_SOURCE_VALUE" "$GITHUB_PAT")
   if [ -d "$API_DIR/.git" ]; then
     echo "▶ Updating existing API repository..."
     cd "$API_DIR"
     git remote set-url origin "$CLONE_URL" 2>/dev/null || true
-    git fetch --all --prune
+    GIT_TERMINAL_PROMPT=0 git fetch --all --prune
     git reset --hard origin/main 2>/dev/null || git reset --hard origin/master 2>/dev/null || true
   else
     echo "▶ Cloning API from Git..."

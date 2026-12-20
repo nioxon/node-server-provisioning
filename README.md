@@ -66,17 +66,37 @@ graph TD
 
 ---
 
-## 🚀 How to Install and Run
+## 🚀 How to Download, Install and Run
 
-### 1. Installation
-To install the NIOXON CLI launcher onto the server:
+### 1. Download on the Server & Run `install.sh`
 
-#### **A. Developer Local Mode**
+#### **A. Recommended: Download via Git (`git clone`) & Install**
+First install `git` (if not already present), clone the repository onto the Ubuntu/Debian server, and run `install.sh`:
 ```bash
-sudo ./install.sh
+sudo apt-get update && sudo apt-get install -y git
+git clone https://github.com/nioxon/node-server-provisioning.git
+cd node-server-provisioning
+sudo bash install.sh
+```
+*(Or make the script executable first: `chmod +x install.sh && sudo ./install.sh`.)*
+
+> To immediately start interactive provisioning right after installing the CLI, pass `--setup`:
+> ```bash
+> sudo bash install.sh --setup
+> ```
+
+#### **B. Alternative: Download ZIP Without Git (`curl` + `unzip`)**
+If you prefer downloading an archive without `git`:
+```bash
+sudo apt-get update && sudo apt-get install -y curl unzip
+curl -fsSL -L https://github.com/nioxon/node-server-provisioning/archive/refs/heads/main.zip -o node-server-provisioning.zip
+unzip -q node-server-provisioning.zip
+cd node-server-provisioning-main
+sudo bash install.sh
 ```
 
-#### **B. Production Server Mode**
+#### **C. One-Liner Remote Server Installer**
+Downloads and clones directly into `/opt/nioxon` in one step:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nioxon/node-server-provisioning/main/install.sh | sudo bash
 ```
@@ -89,6 +109,7 @@ Once installed, use the global `nioxon` command:
 
 | Command | Description |
 | :--- | :--- |
+| `sudo nioxon ui` | Launch Web Setup & Management UI. |
 | `sudo nioxon setup` | Interactive full-stack configuration and installation. Resumes if interrupted. |
 | `sudo nioxon setup -y` | Fully unattended deployment using automated production defaults. |
 | `sudo nioxon setup --force` | Cleans previous installation state and runs fresh from Step 0. |
