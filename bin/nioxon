@@ -703,10 +703,12 @@ doctor() {
   fi
 
   # 4. Check Nginx Config
-  if nginx -t >/dev/null 2>&1; then
+  local nginx_test_out
+  if nginx_test_out=$(nginx -t 2>&1); then
     green "✔ Nginx configuration syntax valid"
   else
     red "✖ Nginx configuration syntax test failed"
+    echo "$nginx_test_out" | sed 's/^/   /'
     check_pass=false
   fi
 
