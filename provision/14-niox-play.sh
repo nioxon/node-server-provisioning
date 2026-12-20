@@ -153,7 +153,7 @@ server {
         try_files \$uri =404;
     }
 
-    location ^~ /hls/ {
+    location /hls/ {
         alias /opt/nioxon/media/hls/;
         sendfile on;
         sendfile_max_chunk 512k;
@@ -231,7 +231,12 @@ server {
 EOF
 
 ln -sf "$NGINX_FRONTEND_CONFIG" /etc/nginx/sites-enabled/niox-play
-nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
+if nginx -t; then
+  systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+else
+  echo "❌ Nginx configuration test failed after writing $NGINX_FRONTEND_CONFIG"
+  exit 1
+fi
 
 # ------------------------------------------------------------------------------
 # 4. Storage & Permissions

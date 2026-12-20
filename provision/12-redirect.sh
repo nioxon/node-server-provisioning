@@ -370,6 +370,11 @@ mkdir -p /etc/nginx/sites-enabled
 ln -sf /etc/nginx/sites-available/captive /etc/nginx/sites-enabled/captive
 rm -f /etc/nginx/sites-enabled/default
 
-nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
+if nginx -t; then
+  systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+else
+  echo "❌ Nginx configuration test failed after writing captive vhost"
+  exit 1
+fi
 
 echo "✔ App-First gateway, silent 204 probes, and /nioxplay.apk hosting configured successfully"
