@@ -917,8 +917,29 @@ start_ui() {
   fi
 
   if [ "$bind_ip" != "127.0.0.1" ]; then
+    local lan_if="${LAN_IFACE:-$(detect_lan)}"
+    if command -v ip >/dev/null 2>&1; then
+      if ! ip -4 -o addr show 2>/dev/null | grep -qw "$bind_ip"; then
+        local detected_lan_ip
+        detected_lan_ip=$(ip -4 -o addr show dev "$lan_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+        if [ -n "$detected_lan_ip" ]; then
+          yellow "ℹ️  Configured LAN_IP ($bind_ip) is not active on $lan_if yet; binding to $detected_lan_ip instead."
+          bind_ip="$detected_lan_ip"
+        fi
+      fi
+    fi
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+      if [ -n "$lan_if" ]; then
+        ufw allow in on "$lan_if" to any port "$port" proto tcp comment 'NIOXON Web UI LAN' >/dev/null 2>&1 || true
+      else
+        ufw allow from 192.168.1.0/24 to any port "$port" proto tcp comment 'NIOXON Web UI LAN' >/dev/null 2>&1 || true
+      fi
+      green "✔ UFW opened port $port/tcp on LAN ($lan_if)"
+    fi
+
     yellow "ℹ️  Binding Web UI to LAN IP $bind_ip (never exposed on 0.0.0.0 / WAN)."
-    yellow "   If UFW is active on LAN, ensure port $port/tcp is allowed from LAN_IFACE if needed."
+    yellow "   Open in laptop browser: http://$bind_ip:$port"
   else
     yellow "ℹ️  Tip: Use 'sudo nioxon ui --lan' to open from a laptop on the EAP225 LAN, or SSH tunnel port $port."
   fi
