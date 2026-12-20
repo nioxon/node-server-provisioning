@@ -317,6 +317,48 @@ server {
         add_header Content-Disposition 'attachment; filename="NioxonCA.crt"';
     }
 
+    # Route local API & media even when client accesses http://192.168.1.2 directly
+    location ^~ /api {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /var/www/nioxplay/api/public/index.php;
+        fastcgi_param SCRIPT_NAME /index.php;
+        fastcgi_param DOCUMENT_ROOT /var/www/nioxplay/api/public;
+        fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;
+        fastcgi_read_timeout 600;
+        fastcgi_buffer_size 128k;
+        fastcgi_buffers 4 256k;
+        fastcgi_busy_buffers_size 256k;
+    }
+
+    location ^~ /storage/ {
+        alias /var/www/nioxplay/api/storage/app/public/;
+        add_header Access-Control-Allow-Origin * always;
+        try_files \$uri =404;
+    }
+
+    location ^~ /hls/ {
+        alias /opt/nioxon/media/hls/;
+        sendfile on;
+        sendfile_max_chunk 512k;
+        tcp_nopush on;
+        tcp_nodelay on;
+        aio threads;
+        directio 8m;
+        add_header Access-Control-Allow-Origin * always;
+        add_header Access-Control-Allow-Methods 'GET, HEAD, OPTIONS' always;
+        add_header Access-Control-Allow-Headers 'Range, Origin, Accept, X-Requested-With, Content-Type' always;
+        add_header Access-Control-Expose-Headers 'Content-Length, Content-Range, Accept-Ranges' always;
+    }
+
+    location ^~ /media/ {
+        alias /opt/nioxon/media/;
+        sendfile on;
+        tcp_nopush on;
+        tcp_nodelay on;
+        add_header Access-Control-Allow-Origin * always;
+        add_header Accept-Ranges bytes always;
+    }
+
     # Fallback to App Download & Web Stream landing page
     location / {
         try_files \$uri \$uri/ /index.html;

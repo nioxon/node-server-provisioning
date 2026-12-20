@@ -122,8 +122,8 @@ NGINX_FRONTEND_CONFIG="/etc/nginx/sites-available/niox-play"
 cat > "$NGINX_FRONTEND_CONFIG" <<EOF
 server {
     listen 80;
-    listen 443 ssl;
-    server_name ${SITE_DOMAIN};
+    listen 443 ssl default_server;
+    server_name ${SITE_DOMAIN} www.${SITE_DOMAIN} ${LAN_IP:-192.168.1.2};
     root ${FRONTEND_DIR}/dist;
 
     # SSL Configuration
@@ -133,6 +133,66 @@ server {
 
     index index.html;
     charset utf-8;
+
+    # Same-origin Laravel API routing (so http(s)://nioxplay.lan/api & 192.168.1.2/api hit PHP-FPM, not SPA index.html)
+    location ^~ /api {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /var/www/nioxplay/api/public/index.php;
+        fastcgi_param SCRIPT_NAME /index.php;
+        fastcgi_param DOCUMENT_ROOT /var/www/nioxplay/api/public;
+        fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;
+        fastcgi_read_timeout 600;
+        fastcgi_buffer_size 128k;
+        fastcgi_buffers 4 256k;
+        fastcgi_busy_buffers_size 256k;
+    }
+
+    location ^~ /storage/ {
+        alias /var/www/nioxplay/api/storage/app/public/;
+        add_header Access-Control-Allow-Origin * always;
+        try_files \$uri =404;
+    }
+
+    location ^~ /hls/ {
+        alias /opt/nioxon/media/hls/;
+        sendfile on;
+        sendfile_max_chunk 512k;
+        tcp_nopush on;
+        tcp_nodelay on;
+        aio threads;
+        directio 8m;
+        add_header Access-Control-Allow-Origin * always;
+        add_header Access-Control-Allow-Methods 'GET, HEAD, OPTIONS' always;
+        add_header Access-Control-Allow-Headers 'Range, Origin, Accept, X-Requested-With, Content-Type' always;
+        add_header Access-Control-Expose-Headers 'Content-Length, Content-Range, Accept-Ranges' always;
+
+        location ~* \.m3u8\$ {
+            add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+            add_header Access-Control-Allow-Origin * always;
+            types {
+                application/vnd.apple.mpegurl m3u8;
+            }
+        }
+
+        location ~* \.(ts|m4s)\$ {
+            add_header Cache-Control "public, max-age=31536000, immutable" always;
+            add_header Accept-Ranges bytes always;
+            add_header Access-Control-Allow-Origin * always;
+            types {
+                video/mp2t ts;
+                video/iso.segment m4s;
+            }
+        }
+    }
+
+    location ^~ /media/ {
+        alias /opt/nioxon/media/;
+        sendfile on;
+        tcp_nopush on;
+        tcp_nodelay on;
+        add_header Access-Control-Allow-Origin * always;
+        add_header Accept-Ranges bytes always;
+    }
 
     # Immutable Cache for Hashed Static Assets
     location /assets/ {
