@@ -989,9 +989,15 @@ link_bus() {
 
   bold "🔗 Linking in-bus edge server with key ${code}..."
   if id "www-data" &>/dev/null; then
-    sudo -u www-data php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud"
+    sudo -u www-data php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud" || exit 1
+    bold "🔄 Running initial Ads & OTT Cloud catalog/media sync..."
+    sudo -u www-data php "${api_dir}/artisan" niox:sync || true
+    sudo -u www-data php "${api_dir}/artisan" ott:sync-cloud || true
   else
-    php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud"
+    php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud" || exit 1
+    bold "🔄 Running initial Ads & OTT Cloud catalog/media sync..."
+    php "${api_dir}/artisan" niox:sync || true
+    php "${api_dir}/artisan" ott:sync-cloud || true
   fi
 }
 
