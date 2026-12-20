@@ -42,34 +42,42 @@ sysctl -p "$SYSCTL_CONF" 2>/dev/null || true
 # 3. Enhance Nginx Core Configuration for Zero-Copy AIO Streaming & Gzip
 NGINX_CONF="/etc/nginx/nginx.conf"
 if [ -f "$NGINX_CONF" ]; then
-  # Ensure worker_rlimit_nofile exists
-  if ! grep -q "worker_rlimit_nofile" "$NGINX_CONF"; then
-    sed -i '/worker_processes/a worker_rlimit_nofile 65535;' "$NGINX_CONF" 2>/dev/null || true
+  # Ensure worker_rlimit_nofile exists (match uncommented worker_processes line only)
+  if ! grep -qE "^\s*worker_rlimit_nofile\b" "$NGINX_CONF"; then
+    sed -i '/^worker_processes/a worker_rlimit_nofile 65535;' "$NGINX_CONF" 2>/dev/null || true
   fi
 
   # Create a modular conf.d snippet instead of brittle sed modifications in nginx.conf
   mkdir -p /etc/nginx/conf.d
-  cat > /etc/nginx/conf.d/nioxon-cdn-tuning.conf <<'EOF'
+  CDN_CONF="/etc/nginx/conf.d/nioxon-cdn-tuning.conf"
+  cat > "$CDN_CONF" <<'EOF'
 # NIOXON In-Bus High-Throughput & Zero-Buffering CDN Settings
 aio threads;
 directio 8m;
 open_file_cache max=10000 inactive=1d;
 open_file_cache_valid 5m;
 open_file_cache_min_uses 1;
-server_tokens off;
 
 # High concurrency timeouts and buffers
 client_max_body_size 10G;
 client_body_buffer_size 128k;
 client_header_buffer_size 4k;
 large_client_header_buffers 4 16k;
+EOF
 
-# Gzip compression for API JSON and web assets
-gzip on;
-gzip_vary on;
-gzip_proxied any;
-gzip_comp_level 5;
-gzip_min_length 256;
+  # Only add directives that are not already active in /etc/nginx/nginx.conf
+  has_nginx_directive() {
+    grep -qE "^[[:space:]]*$1[[:space:]]" "$NGINX_CONF" 2>/dev/null
+  }
+
+  has_nginx_directive "server_tokens" || echo "server_tokens off;" >> "$CDN_CONF"
+  has_nginx_directive "gzip" || echo "gzip on;" >> "$CDN_CONF"
+  has_nginx_directive "gzip_vary" || echo "gzip_vary on;" >> "$CDN_CONF"
+  has_nginx_directive "gzip_proxied" || echo "gzip_proxied any;" >> "$CDN_CONF"
+  has_nginx_directive "gzip_comp_level" || echo "gzip_comp_level 5;" >> "$CDN_CONF"
+  has_nginx_directive "gzip_min_length" || echo "gzip_min_length 256;" >> "$CDN_CONF"
+  if ! has_nginx_directive "gzip_types"; then
+    cat >> "$CDN_CONF" <<'EOF'
 gzip_types
     application/atom+xml
     application/javascript
@@ -96,6 +104,7 @@ gzip_types
     text/x-component
     text/x-cross-domain-policy;
 EOF
+  fi
 
 fi
 
