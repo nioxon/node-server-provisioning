@@ -411,7 +411,7 @@ configure() {
     WIFI_SSID="${WIFI_SSID:-}"
     WIFI_PASSWORD="${WIFI_PASSWORD:-}"
     APP_SOURCE_TYPE="git"
-    API_SOURCE_VALUE="https://github.com/nioxon/nioxplay-app-ott-api"
+    API_SOURCE_VALUE="https://github.com/nioxon/nioxplay-ott-node-server-api"
     FRONTEND_SOURCE_VALUE="https://github.com/nioxon/niox-play"
     
     GITHUB_PAT=$(detect_usb_pat || true)
@@ -465,8 +465,8 @@ configure() {
 
     GITHUB_PAT=""
     if [ "$APP_SOURCE_TYPE" = "git" ]; then
-      read -p "API Git Repository URL [https://github.com/nioxon/nioxplay-app-ott-api]: " API_SOURCE_VALUE
-      API_SOURCE_VALUE=${API_SOURCE_VALUE:-https://github.com/nioxon/nioxplay-app-ott-api}
+      read -p "API Git Repository URL [https://github.com/nioxon/nioxplay-ott-node-server-api]: " API_SOURCE_VALUE
+      API_SOURCE_VALUE=${API_SOURCE_VALUE:-https://github.com/nioxon/nioxplay-ott-node-server-api}
 
       read -p "Frontend Git Repository URL [https://github.com/nioxon/niox-play]: " FRONTEND_SOURCE_VALUE
       FRONTEND_SOURCE_VALUE=${FRONTEND_SOURCE_VALUE:-https://github.com/nioxon/niox-play}
@@ -482,7 +482,7 @@ configure() {
       read -p "Local API Directory Path: " API_SOURCE_VALUE
       read -p "Local Frontend Directory Path: " FRONTEND_SOURCE_VALUE
     else
-      API_SOURCE_VALUE="nioxplay-app-ott-api"
+      API_SOURCE_VALUE="nioxplay-ott-node-server-api"
       FRONTEND_SOURCE_VALUE="niox-play"
     fi
   fi

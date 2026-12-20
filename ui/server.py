@@ -123,7 +123,7 @@ def parse_runtime_env() -> dict:
         "WIFI_PASSWORD": "",
         "ENABLE_DHCP": "true",
         "APP_SOURCE_TYPE": "git",
-        "API_SOURCE_VALUE": "https://github.com/nioxon/nioxplay-app-ott-api",
+        "API_SOURCE_VALUE": "https://github.com/nioxon/nioxplay-ott-node-server-api",
         "FRONTEND_SOURCE_VALUE": "https://github.com/nioxon/niox-play",
         "GITHUB_PAT": "",
     }
@@ -446,7 +446,7 @@ def validate_config_payload(payload: dict, existing: dict) -> tuple:
         if not frontend_source.startswith("/") or ".." in frontend_source:
             errors.append("Local Frontend path must be an absolute path without '..'.")
     else:
-        api_source = api_source or "nioxplay-app-ott-api"
+        api_source = api_source or "nioxplay-ott-node-server-api"
         frontend_source = frontend_source or "niox-play"
 
     if "GITHUB_PAT" in payload and payload.get("GITHUB_PAT") != "":
