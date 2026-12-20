@@ -918,13 +918,36 @@ start_ui() {
 
   if [ "$bind_ip" != "127.0.0.1" ]; then
     local lan_if="${LAN_IFACE:-$(detect_lan)}"
+    local netmask="${LAN_NETMASK:-24}"
     if command -v ip >/dev/null 2>&1; then
       if ! ip -4 -o addr show 2>/dev/null | grep -qw "$bind_ip"; then
-        local detected_lan_ip
-        detected_lan_ip=$(ip -4 -o addr show dev "$lan_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+        local detected_lan_ip=""
+        if [ -n "$lan_if" ]; then
+          detected_lan_ip=$(ip -4 -o addr show dev "$lan_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+        fi
         if [ -n "$detected_lan_ip" ]; then
           yellow "ℹ️  Configured LAN_IP ($bind_ip) is not active on $lan_if yet; binding to $detected_lan_ip instead."
           bind_ip="$detected_lan_ip"
+        elif [ -n "$lan_if" ] && [ -d "/sys/class/net/$lan_if" ] && [ "$(id -u)" -eq 0 ]; then
+          ip link set dev "$lan_if" up 2>/dev/null || true
+          if ip addr replace "${bind_ip}/${netmask}" dev "$lan_if" 2>/dev/null; then
+            green "✔ Assigned ${bind_ip}/${netmask} onto LAN interface $lan_if for Setup UI"
+          fi
+        fi
+
+        # Final check: if still not assigned on any interface, try any active global IPv4 or fail clearly
+        if ! ip -4 -o addr show 2>/dev/null | grep -qw "$bind_ip"; then
+          local any_ip
+          any_ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+          if [ -n "$any_ip" ]; then
+            yellow "ℹ️  LAN IP $bind_ip not assigned; binding to active interface IP $any_ip instead."
+            bind_ip="$any_ip"
+          else
+            red "❌ No IPv4 address available on $lan_if for $bind_ip."
+            echo "   Run: sudo ip addr add ${bind_ip}/${netmask} dev ${lan_if:-eth0} && sudo ip link set ${lan_if:-eth0} up"
+            echo "   Or pass an active IP directly: sudo nioxon ui --bind <ACTIVE_SERVER_IP>"
+            exit 1
+          fi
         fi
       fi
     fi
