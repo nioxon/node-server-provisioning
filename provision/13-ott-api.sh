@@ -38,10 +38,13 @@ if [ "$APP_SOURCE_TYPE" = "git" ]; then
   CLONE_URL=$(get_git_clone_url "$API_SOURCE_VALUE" "$GITHUB_PAT")
   if [ -d "$API_DIR/.git" ]; then
     echo "▶ Updating existing API repository..."
+    git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$API_DIR" || \
+      git config --global --add safe.directory "$API_DIR" 2>/dev/null || true
     cd "$API_DIR"
-    git remote set-url origin "$CLONE_URL" 2>/dev/null || true
-    GIT_TERMINAL_PROMPT=0 git fetch --all --prune
-    git reset --hard origin/main 2>/dev/null || git reset --hard origin/master 2>/dev/null || true
+    git -c safe.directory="$API_DIR" remote set-url origin "$CLONE_URL" 2>/dev/null || true
+    GIT_TERMINAL_PROMPT=0 git -c safe.directory="$API_DIR" fetch --all --prune
+    git -c safe.directory="$API_DIR" reset --hard origin/main 2>/dev/null || \
+      git -c safe.directory="$API_DIR" reset --hard origin/master 2>/dev/null || true
   else
     echo "▶ Cloning API from Git..."
     rm -rf "$API_DIR"
