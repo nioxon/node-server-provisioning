@@ -11,10 +11,14 @@ import hmac
 import ipaddress
 import json
 import os
+import pty
 import re
 import secrets
+import select
 import shlex
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -31,7 +35,11 @@ RUNTIME_ENV = CONFIG_DIR / "runtime.env"
 STATE_FILE = CONFIG_DIR / "state.log"
 FAILED_STEP_FILE = CONFIG_DIR / "failed.step"
 LOG_FILE = CONFIG_DIR / "provision.log"
+CLONE_HISTORY_FILE = CONFIG_DIR / "clone_history.json"
+CLONE_KEY_FILE = CONFIG_DIR / "clone_id_ed25519"
 NIOXON_BIN = BASE_DIR / "bin" / "nioxon"
+OTT_API_DIR = Path("/var/www/nioxplay/api")
+FRONTEND_DIR = Path("/var/www/nioxplay/frontend")
 
 SESSION_TTL_SECONDS = 1800  # 30 minutes
 MAX_BODY_BYTES = 64 * 1024  # 64 KB
@@ -73,10 +81,12 @@ ALLOWED_ACTIONS = {
 }
 
 IFACE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,20}$")
+SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 PROJECT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 SOURCE_URL_RE = re.compile(r"^(https?://|/|~)[a-zA-Z0-9._/~:-]{1,250}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\r")
+RSYNC_PROG_RE = re.compile(r"(\d[\d,]*)\s+(\d{1,3})%\s+(\S+/s)")
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -95,6 +105,20 @@ job_state = {
     "finished_at": None,
     "exit_code": None,
     "output": "",
+}
+clone_state = {
+    "running": False,
+    "target_ip": "",
+    "target_mac": "",
+    "target_host": "",
+    "phase": "Idle",
+    "percent": 0,
+    "transfer_stats": "",
+    "started_at": None,
+    "finished_at": None,
+    "exit_code": None,
+    "error": "",
+    "log": "",
 }
 
 
@@ -525,6 +549,767 @@ def start_background_action(action_key: str, step_arg: str = ""):
     return True, "Started"
 
 
+# ---------------- LAN Fleet Cloner Helpers ----------------
+def format_human_bytes(num_bytes: int) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    rc, out, _ = run_cmd(["du", "-sb", str(path)], timeout=8)
+    if rc == 0 and out.strip():
+        try:
+            return int(out.strip().split()[0])
+        except (ValueError, IndexError):
+            pass
+    return 0
+
+
+def read_clone_history() -> list:
+    if not CLONE_HISTORY_FILE.is_file():
+        return []
+    try:
+        data = json.loads(CLONE_HISTORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_clone_history(entries: list) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = CLONE_HISTORY_FILE.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(entries[:100], indent=2), encoding="utf-8")
+    os.replace(tmp_path, CLONE_HISTORY_FILE)
+
+
+def upsert_clone_history(record: dict) -> None:
+    with state_lock:
+        entries = read_clone_history()
+        key_mac = (record.get("mac") or "").lower()
+        key_ip = record.get("ip") or ""
+        updated = False
+        for idx, item in enumerate(entries):
+            same_mac = key_mac and (item.get("mac") or "").lower() == key_mac
+            same_ip = key_ip and item.get("ip") == key_ip
+            if same_mac or (not key_mac and same_ip):
+                entries[idx] = {**item, **record}
+                updated = True
+                break
+        if not updated:
+            entries.insert(0, record)
+        save_clone_history(entries)
+
+
+def parse_ott_env_keys() -> dict:
+    env_file = OTT_API_DIR / ".env"
+    vals = {}
+    if not env_file.is_file():
+        return vals
+    try:
+        for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return vals
+
+
+def get_master_info() -> dict:
+    env_map = parse_runtime_env()
+    ott_env = parse_ott_env_keys()
+    device_id = ott_env.get("NIOXADS_DEVICE_ID", "").strip()
+    bus_id = ott_env.get("BUS_ID", "").strip()
+
+    pub_bytes = dir_size_bytes(OTT_API_DIR / "storage" / "app" / "public")
+    hls_bytes = dir_size_bytes(Path("/opt/nioxon/media"))
+    total_media_bytes = pub_bytes + hls_bytes
+
+    db_counts = {}
+    db_pass_file = Path("/opt/nioxon/config/db.pass")
+    if db_pass_file.is_file():
+        try:
+            db_pass = db_pass_file.read_text(encoding="utf-8").strip()
+            sql = (
+                "SELECT 'movies', COUNT(*) FROM movie_videos "
+                "UNION ALL SELECT 'series', COUNT(*) FROM series "
+                "UNION ALL SELECT 'episodes', COUNT(*) FROM episodes "
+                "UNION ALL SELECT 'sliders', COUNT(*) FROM slider;"
+            )
+            rc, out, _ = run_cmd(
+                ["mysql", "-unioxplay", f"-p{db_pass}", "-h", "127.0.0.1", "-N", "-B", "nioxplay", "-e", sql],
+                timeout=5,
+            )
+            if rc == 0:
+                for line in out.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) == 2:
+                        db_counts[parts[0]] = int(parts[1]) if parts[1].isdigit() else 0
+        except OSError:
+            pass
+
+    return {
+        "lan_ip": env_map.get("LAN_IP", "192.168.1.2"),
+        "lan_iface": env_map.get("LAN_IFACE", ""),
+        "site_domain": env_map.get("SITE_DOMAIN", "nioxplay.lan"),
+        "is_unlinked": not bool(device_id or bus_id),
+        "device_id": device_id,
+        "bus_id": bus_id,
+        "media_bytes": total_media_bytes,
+        "media_human": format_human_bytes(total_media_bytes),
+        "catalog_counts": db_counts,
+        "api_ready": (OTT_API_DIR / "artisan").is_file(),
+        "frontend_ready": (FRONTEND_DIR / "dist" / "index.html").is_file(),
+    }
+
+
+def clear_master_bus_identity() -> tuple:
+    env_file = OTT_API_DIR / ".env"
+    if env_file.is_file():
+        lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        strip_keys = ("NIOXADS_DEVICE_ID=", "NIOXADS_API_TOKEN=", "NIOXADS_DEVICE_TOKEN=", "BUS_ID=")
+        filtered = [ln for ln in lines if not any(ln.strip().startswith(prefix) for prefix in strip_keys)]
+        env_file.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+
+    db_pass_file = Path("/opt/nioxon/config/db.pass")
+    if db_pass_file.is_file():
+        db_pass = db_pass_file.read_text(encoding="utf-8").strip()
+        run_cmd(
+            ["mysql", "-unioxplay", f"-p{db_pass}", "-h", "127.0.0.1", "nioxplay", "-e", "TRUNCATE TABLE ad_logs;"],
+            timeout=5,
+        )
+
+    if (OTT_API_DIR / "artisan").is_file():
+        run_cmd(["php", str(OTT_API_DIR / "artisan"), "config:clear"], timeout=10)
+    return True, "Master bus linking cleared. Server is now an Unassigned Golden Master."
+
+
+def tcp_port_open(ip: str, port: int, timeout_sec: float = 0.35) -> bool:
+    try:
+        with socket.create_connection((ip, port), timeout=timeout_sec):
+            return True
+    except OSError:
+        return False
+
+
+def discover_lan_peers() -> list:
+    env_map = parse_runtime_env()
+    master_ip = env_map.get("LAN_IP", "192.168.1.2").strip()
+    lan_iface = env_map.get("LAN_IFACE", "").strip()
+    peers_by_ip = {}
+
+    # 1. Read Dnsmasq DHCP leases
+    for lease_path in (Path("/var/lib/misc/dnsmasq.leases"), Path("/var/lib/dnsmasq/dnsmasq.leases")):
+        if not lease_path.is_file():
+            continue
+        try:
+            for row in lease_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                cols = row.split()
+                if len(cols) >= 4:
+                    mac, ip_str, host = cols[1].lower(), cols[2], cols[3]
+                    if ip_str == master_ip:
+                        continue
+                    peers_by_ip[ip_str] = {
+                        "ip": ip_str,
+                        "mac": mac,
+                        "hostname": "" if host == "*" else host,
+                        "source": "DHCP",
+                        "arp_state": "LEASED",
+                    }
+        except OSError:
+            pass
+
+    # 2. Read live ARP / Neighbor table on LAN interface
+    neigh_cmd = ["ip", "-4", "neigh", "show"]
+    if lan_iface and IFACE_RE.match(lan_iface):
+        neigh_cmd.extend(["dev", lan_iface])
+    rc, out, _ = run_cmd(neigh_cmd, timeout=4)
+    if rc == 0 and out.strip():
+        for line in out.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            ip_str = parts[0]
+            if ip_str == master_ip:
+                continue
+            try:
+                ip_obj = ipaddress.IPv4Address(ip_str)
+                if not ip_obj.is_private:
+                    continue
+            except ipaddress.AddressValueError:
+                continue
+            arp_state = parts[-1]
+            if arp_state == "FAILED":
+                continue
+            mac = ""
+            if "lladdr" in parts:
+                idx = parts.index("lladdr")
+                if idx + 1 < len(parts):
+                    mac = parts[idx + 1].lower()
+            existing = peers_by_ip.get(ip_str, {"ip": ip_str, "mac": mac, "hostname": "", "source": "ARP"})
+            if mac:
+                existing["mac"] = mac
+            existing["arp_state"] = arp_state
+            peers_by_ip[ip_str] = existing
+
+    # 3. Probe SSH port 22 concurrently & merge clone history
+    history = read_clone_history()
+    hist_by_mac = {(h.get("mac") or "").lower(): h for h in history if h.get("mac")}
+    hist_by_ip = {h.get("ip"): h for h in history if h.get("ip")}
+
+    peer_list = list(peers_by_ip.values())
+    ssh_results = {}
+
+    def probe_one(ip_val: str):
+        ssh_results[ip_val] = tcp_port_open(ip_val, 22, 0.35)
+
+    threads = [threading.Thread(target=probe_one, args=(p["ip"],), daemon=True) for p in peer_list]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=1.0)
+
+    with state_lock:
+        active_ip = clone_state["target_ip"] if clone_state["running"] else ""
+        active_pct = clone_state["percent"]
+        active_phase = clone_state["phase"]
+
+    enriched = []
+    for p in peer_list:
+        ip_str = p["ip"]
+        mac = p.get("mac", "")
+        ssh_open = ssh_results.get(ip_str, False)
+        prev = hist_by_mac.get(mac) or hist_by_ip.get(ip_str) or {}
+
+        is_ap = ip_str == "192.168.1.10" and not ssh_open
+        if ip_str == active_ip:
+            status = f"Cloning ({active_pct}%)"
+            status_kind = "running"
+        elif is_ap:
+            status = "TP-Link EAP225 AP"
+            status_kind = "neutral"
+        elif prev.get("status"):
+            status = prev["status"]
+            status_kind = prev.get("status_kind", "ok" if "Completed" in status else "fail")
+        elif ssh_open:
+            status = "Ready for Clone (SSH Open)"
+            status_kind = "ready"
+        else:
+            status = "LAN Connected (No SSH)"
+            status_kind = "neutral"
+
+        enriched.append({
+            "ip": ip_str,
+            "mac": mac or "-",
+            "hostname": p.get("hostname") or prev.get("hostname") or "unknown",
+            "source": p.get("source", "ARP"),
+            "arp_state": p.get("arp_state", ""),
+            "ssh_open": ssh_open,
+            "is_ap": is_ap,
+            "clone_status": status,
+            "status_kind": status_kind,
+            "last_cloned_at": prev.get("finished_at_iso", ""),
+            "media_human": prev.get("media_human", ""),
+            "phase_detail": active_phase if ip_str == active_ip else prev.get("note", ""),
+        })
+
+    # Sort SSH-open servers first, then active/ARP reachable, AP last
+    enriched.sort(key=lambda x: (x["is_ap"], not x["ssh_open"], x["ip"]))
+    return enriched
+
+
+def append_clone_log(line: str, secret: str = "") -> None:
+    safe = redact_secrets(line, parse_runtime_env())
+    if secret and len(secret) >= 2:
+        safe = safe.replace(secret, "***")
+    with state_lock:
+        buf = clone_state["log"]
+        new_buf = (buf + ("\n" if buf else "") + safe)[-16000:]
+        clone_state["log"] = new_buf
+
+
+def update_clone_progress(phase: str = None, percent: int = None, transfer_stats: str = None) -> None:
+    with state_lock:
+        if phase is not None:
+            clone_state["phase"] = phase
+        if percent is not None:
+            clone_state["percent"] = max(0, min(100, int(percent)))
+        if transfer_stats is not None:
+            clone_state["transfer_stats"] = transfer_stats
+
+
+def ensure_clone_keypair() -> Path:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    pub_file = Path(str(CLONE_KEY_FILE) + ".pub")
+    if not CLONE_KEY_FILE.is_file() or not pub_file.is_file():
+        if CLONE_KEY_FILE.exists():
+            CLONE_KEY_FILE.unlink()
+        if pub_file.exists():
+            pub_file.unlink()
+        run_cmd(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(CLONE_KEY_FILE), "-C", "nioxon-master-cloner"], timeout=10)
+        os.chmod(CLONE_KEY_FILE, 0o600)
+    return CLONE_KEY_FILE
+
+
+def run_pty_command(cmd_args: list, password: str = "", timeout_sec: int = 120) -> tuple:
+    """Execute ssh/scp/ssh-copy-id via a PTY so password auth works without external sshpass."""
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        cmd_args,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    output_chunks = []
+    sent_pw_count = 0
+    deadline = time.time() + timeout_sec
+    buf_tail = ""
+
+    try:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                proc.kill()
+                output_chunks.append("\n[Timed out waiting for SSH command]")
+                return 124, "".join(output_chunks)
+
+            rlist, _, _ = select.select([master_fd], [], [], min(0.5, remaining))
+            if master_fd in rlist:
+                try:
+                    data = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+                except OSError:
+                    break
+                if not data:
+                    break
+                output_chunks.append(data)
+                buf_tail = (buf_tail + data)[-256:]
+                low = buf_tail.lower()
+                if password and sent_pw_count < 3 and ("password:" in low or "[sudo] password" in low):
+                    os.write(master_fd, (password + "\n").encode("utf-8"))
+                    sent_pw_count += 1
+                    buf_tail = ""
+            elif proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=5)
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+    return rc, "".join(output_chunks)
+
+
+def run_remote_ssh(ip: str, user: str, key_path: Path, remote_cmd: str, password: str = "", use_sudo: bool = False, timeout_sec: int = 300) -> tuple:
+    ssh_base = [
+        "ssh",
+        "-i", str(key_path),
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ConnectTimeout=10",
+        "-o", "BatchMode=yes",
+        f"{user}@{ip}",
+    ]
+    if use_sudo and user != "root":
+        wrapped = f"sudo -S -p '' bash -lc {shlex.quote(remote_cmd)}"
+        proc = subprocess.run(
+            ssh_base + [wrapped],
+            input=(password + "\n") if password else "",
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    else:
+        proc = subprocess.run(
+            ssh_base + [f"bash -lc {shlex.quote(remote_cmd)}"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    return proc.returncode, (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+
+
+def run_rsync_with_progress(src: str, dst: str, key_path: Path, ssh_user: str, password: str, base_pct: int, span_pct: int, label: str, extra_args=None) -> tuple:
+    ssh_cmd = f"ssh -i {shlex.quote(str(key_path))} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes"
+    cmd = ["rsync", "-ah", "--info=progress2", "-e", ssh_cmd]
+    if extra_args:
+        cmd.extend(extra_args)
+    if ssh_user != "root":
+        # Allow remote rsync to write root/www-data owned directories cleanly
+        sudo_wrapper = f"echo {shlex.quote(password)} | sudo -S -p '' rsync" if password else "sudo -n rsync"
+        cmd.extend(["--rsync-path", sudo_wrapper])
+    cmd.extend([src, dst])
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    tail_lines = []
+    last_pct = -1
+
+    while True:
+        chunk = proc.stdout.readline() if proc.stdout else ""
+        if chunk == "" and proc.poll() is not None:
+            break
+        if not chunk:
+            continue
+        clean_line = clean_ansi(chunk).strip()
+        m = RSYNC_PROG_RE.search(clean_line)
+        if m:
+            transferred, pct_str, speed = m.group(1), m.group(2), m.group(3)
+            sub_pct = int(pct_str)
+            overall = base_pct + int((sub_pct / 100.0) * span_pct)
+            stats_txt = f"{transferred} bytes ({sub_pct}% of {label}) @ {speed}"
+            update_clone_progress(percent=overall, transfer_stats=stats_txt)
+            if sub_pct >= last_pct + 10:
+                last_pct = sub_pct
+                append_clone_log(f"[{label}] {sub_pct}% • {speed}", password)
+        elif clean_line:
+            tail_lines.append(clean_line)
+            if len(tail_lines) > 25:
+                tail_lines.pop(0)
+
+    rc = proc.wait()
+    return rc, "\n".join(tail_lines)
+
+
+def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: dict) -> tuple:
+    with state_lock:
+        if clone_state["running"]:
+            return False, "A server clone job is already running."
+        if job_state["running"]:
+            return False, "Another provisioning task is running on Master."
+
+        peers = discover_lan_peers()
+        matched = next((p for p in peers if p["ip"] == target_ip), None)
+        clone_state.update({
+            "running": True,
+            "target_ip": target_ip,
+            "target_mac": matched["mac"] if matched and matched["mac"] != "-" else "",
+            "target_host": matched["hostname"] if matched else target_ip,
+            "phase": "1/6 Preflight & SSH Auth",
+            "percent": 2,
+            "transfer_stats": "",
+            "started_at": time.time(),
+            "finished_at": None,
+            "exit_code": None,
+            "error": "",
+            "log": f"Starting LAN clone to {ssh_user}@{target_ip}...",
+        })
+
+    def worker():
+        rc_final = 1
+        err_msg = ""
+        master_info = get_master_info()
+        env_map = parse_runtime_env()
+        target_mac = clone_state["target_mac"]
+        target_host = clone_state["target_host"]
+        dump_path = Path("/tmp/nioxon_clone_catalog.sql")
+
+        try:
+            # 1. Install ephemeral SSH key on secondary over LAN
+            update_clone_progress("1/6 Preflight & SSH Auth", 5, "")
+            key_path = ensure_clone_keypair()
+            pub_key = Path(str(key_path) + ".pub").read_text(encoding="utf-8").strip()
+
+            install_key_cmd = (
+                f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+                f"grep -qxF {shlex.quote(pub_key)} ~/.ssh/authorized_keys 2>/dev/null || "
+                f"echo {shlex.quote(pub_key)} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+            )
+            ssh_pw_cmd = [
+                "ssh",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ConnectTimeout=10",
+                "-o", "PreferredAuthentications=password,keyboard-interactive,publickey",
+                f"{ssh_user}@{target_ip}",
+                install_key_cmd,
+            ]
+            rc, out = run_pty_command(ssh_pw_cmd, ssh_password, timeout_sec=30)
+            if rc != 0:
+                raise RuntimeError(f"SSH login failed for {ssh_user}@{target_ip}. Check password/username/SSH access.")
+            append_clone_log("✔ SSH key verified on secondary server.", ssh_password)
+
+            # Inspect remote NIC & packages
+            probe_script = (
+                "ACTUAL_NIC=$(ip -o link show | awk -F': ' '$2 !~ /^(lo|wl|docker|br-|veth)/ {print $2; exit}'); "
+                "echo NIC=$ACTUAL_NIC; "
+                "hostname; "
+                "df -BG --output=avail / | tail -n1"
+            )
+            rc, probe_out = run_remote_ssh(target_ip, ssh_user, key_path, probe_script, ssh_password, use_sudo=False, timeout_sec=15)
+            if rc != 0:
+                raise RuntimeError(f"Remote probe failed: {probe_out}")
+            remote_nic = env_map.get("LAN_IFACE", "eth0")
+            for ln in probe_out.splitlines():
+                if ln.startswith("NIC=") and ln.split("=", 1)[1].strip():
+                    remote_nic = ln.split("=", 1)[1].strip()
+            append_clone_log(f"✔ Remote NIC detected: {remote_nic}", ssh_password)
+
+            # 2. Push /opt/nioxon provisioner & base packages check
+            update_clone_progress("2/6 Syncing Provisioner & Base Stack", 15, "")
+            rc, out = run_rsync_with_progress(
+                f"{BASE_DIR}/",
+                f"{ssh_user}@{target_ip}:/opt/nioxon/",
+                key_path, ssh_user, ssh_password, 15, 10, "Provisioner",
+                extra_args=["--exclude=config/runtime.env", "--exclude=config/state.log", "--exclude=config/failed.step", "--exclude=config/provision.log", "--exclude=config/clone_*", "--exclude=config/db.pass"],
+            )
+            if rc != 0:
+                raise RuntimeError(f"Failed syncing /opt/nioxon: {out}")
+
+            # Write clean secondary runtime.env pointing to local synced app
+            sec_cfg = {
+                "PROJECT_NAME": env_map.get("PROJECT_NAME", "nioxon"),
+                "SITE_DOMAIN": env_map.get("SITE_DOMAIN", "nioxplay.lan"),
+                "LAN_IFACE": remote_nic,
+                "LAN_IP": env_map.get("LAN_IP", "192.168.1.2"),
+                "LAN_NETMASK": env_map.get("LAN_NETMASK", "24"),
+                "WIFI_IFACE": env_map.get("WIFI_IFACE", ""),
+                "WIFI_SSID": env_map.get("WIFI_SSID", ""),
+                "WIFI_PASSWORD": env_map.get("WIFI_PASSWORD", ""),
+                "ENABLE_DHCP": env_map.get("ENABLE_DHCP", "true"),
+                "APP_SOURCE_TYPE": "local",
+                "API_SOURCE_VALUE": "/var/www/nioxplay/api",
+                "FRONTEND_SOURCE_VALUE": "/var/www/nioxplay/frontend",
+                "GITHUB_PAT": "",
+            }
+            sec_env_str = "\n".join(f"{k}={shlex.quote(str(v))}" for k, v in sec_cfg.items()) + "\n"
+            prep_cmd = (
+                "mkdir -p /opt/nioxon/config /var/www/nioxplay/api /var/www/nioxplay/frontend /opt/nioxon/media && "
+                "chmod 750 /opt/nioxon/config && "
+                f"printf %s {shlex.quote(sec_env_str)} > /opt/nioxon/config/runtime.env && chmod 600 /opt/nioxon/config/runtime.env"
+            )
+            rc, out = run_remote_ssh(target_ip, ssh_user, key_path, prep_cmd, ssh_password, use_sudo=True, timeout_sec=30)
+            if rc != 0:
+                raise RuntimeError(f"Failed preparing secondary /opt/nioxon config: {out}")
+
+            if options.get("sync_app", True):
+                # Install missing OS services on secondary if fresh Ubuntu
+                pkg_check_cmd = (
+                    "missing=''; "
+                    "for p in nginx php8.3-fpm mysql-server redis-server dnsmasq supervisor ffmpeg; do "
+                    "  dpkg -s $p >/dev/null 2>&1 || missing=\"$missing $p\"; "
+                    "done; "
+                    "if [ -n \"$missing\" ]; then "
+                    "  echo \"Installing base stack packages:$missing\"; "
+                    "  for s in 00-system 02-network-manager 03-nginx 03b-local-cdn 04-php 05-mysql 06-node 07-redis 08-supervisor 09-ssl; do "
+                    "    bash /opt/nioxon/provision/${s}.sh || exit 1; "
+                    "  done; "
+                    "else "
+                    "  echo 'Base stack packages already installed.'; "
+                    "  bash /opt/nioxon/provision/03b-local-cdn.sh; "
+                    "  bash /opt/nioxon/provision/09-ssl.sh; "
+                    "fi"
+                )
+                rc, out = run_remote_ssh(target_ip, ssh_user, key_path, pkg_check_cmd, ssh_password, use_sudo=True, timeout_sec=1200)
+                append_clone_log(out[-2000:], ssh_password)
+                if rc != 0:
+                    raise RuntimeError("Base stack installation failed on secondary (if offline Ubuntu, pre-install base packages or connect Wi-Fi).")
+
+                # 3. Sync OTT API (with vendor/) & Vue Frontend (with dist/)
+                update_clone_progress("3/6 Syncing OTT API & Frontend Bundle", 30, "")
+                rc, out = run_rsync_with_progress(
+                    f"{OTT_API_DIR}/",
+                    f"{ssh_user}@{target_ip}:{OTT_API_DIR}/",
+                    key_path, ssh_user, ssh_password, 30, 12, "OTT API",
+                    extra_args=["--delete", "--exclude=.env", "--exclude=.git", "--exclude=storage/logs/*", "--exclude=storage/app/public/*", "--exclude=bootstrap/cache/*.php"],
+                )
+                if rc != 0:
+                    raise RuntimeError(f"Failed syncing OTT API: {out}")
+
+                rc, out = run_rsync_with_progress(
+                    f"{FRONTEND_DIR}/",
+                    f"{ssh_user}@{target_ip}:{FRONTEND_DIR}/",
+                    key_path, ssh_user, ssh_password, 42, 6, "Frontend UI",
+                    extra_args=["--delete", "--exclude=.git", "--exclude=node_modules"],
+                )
+                if rc != 0:
+                    raise RuntimeError(f"Failed syncing Frontend UI: {out}")
+                append_clone_log("✔ OTT API & Frontend bundle synced over LAN.", ssh_password)
+
+            # 4. Sync Media Storage (the heavy payload, streamed live!)
+            if options.get("sync_media", True):
+                update_clone_progress("4/6 Streaming Offline Media Over LAN", 48, "")
+                pub_src = OTT_API_DIR / "storage" / "app" / "public"
+                if pub_src.is_dir():
+                    rc, out = run_rsync_with_progress(
+                        f"{pub_src}/",
+                        f"{ssh_user}@{target_ip}:{pub_src}/",
+                        key_path, ssh_user, ssh_password, 48, 22, "Public Media",
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"Media rsync failed: {out}")
+
+                if Path("/opt/nioxon/media").is_dir():
+                    rc, out = run_rsync_with_progress(
+                        "/opt/nioxon/media/",
+                        f"{ssh_user}@{target_ip}:/opt/nioxon/media/",
+                        key_path, ssh_user, ssh_password, 70, 12, "HLS/APK Media",
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"HLS/Media rsync failed: {out}")
+                append_clone_log("✔ All media assets cloned over LAN.", ssh_password)
+
+            # 5. Clone Catalog DB & Strip Bus Identity on Secondary
+            if options.get("sync_db", True):
+                update_clone_progress("5/6 Cloning Catalog DB & Resetting Bus Identity", 84, "")
+                db_pass_file = Path("/opt/nioxon/config/db.pass")
+                if not db_pass_file.is_file():
+                    raise RuntimeError("Master /opt/nioxon/config/db.pass not found.")
+                master_db_pass = db_pass_file.read_text(encoding="utf-8").strip()
+                tables = [
+                    "settings", "language", "genres", "actor_director", "series",
+                    "season", "episodes", "movie_videos", "slider", "home_sections", "creator_contents",
+                ]
+                # Only dump tables that actually exist on Master
+                rc, tbl_out, _ = run_cmd(
+                    ["mysql", "-unioxplay", f"-p{master_db_pass}", "-h", "127.0.0.1", "-N", "-B", "nioxplay", "-e", "SHOW TABLES;"],
+                    timeout=5,
+                )
+                existing_tables = [t for t in tables if t in set(tbl_out.splitlines())]
+                if existing_tables:
+                    dump_cmd = [
+                        "mysqldump", "-unioxplay", f"-p{master_db_pass}", "-h", "127.0.0.1",
+                        "--no-create-info", "--replace", "nioxplay",
+                    ] + existing_tables
+                    with open(dump_path, "w", encoding="utf-8") as df:
+                        proc = subprocess.run(dump_cmd, stdout=df, stderr=subprocess.PIPE, text=True, timeout=60)
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"Master mysqldump failed: {proc.stderr}")
+
+                    # Configure secondary API DB, Nginx vhost, and migrations via 13-ott-api + copy frontend nginx config
+                    sec_api_cmd = (
+                        f"cd {OTT_API_DIR} && "
+                        "bash /opt/nioxon/provision/13-ott-api.sh || exit 1; "
+                        "sed -i -E '/^(NIOXADS_DEVICE_ID|NIOXADS_API_TOKEN|NIOXADS_DEVICE_TOKEN|BUS_ID)=/d' /var/www/nioxplay/api/.env; "
+                        "chown -R www-data:www-data /var/www/nioxplay /opt/nioxon/media"
+                    )
+                    # Run 13-ott-api only for env/db/nginx/cron/supervisor (skip git pull since APP_SOURCE_TYPE=local)
+                    # Update secondary runtime.env briefly? Actually 13-ott-api with APP_SOURCE_TYPE=local rsyncs /var/www/nioxplay/api onto itself harmlessly if skipped; safer to run DB/nginx steps directly:
+                    site_domain = env_map.get("SITE_DOMAIN", "nioxplay.lan")
+                    lan_ip = env_map.get("LAN_IP", "192.168.1.2")
+                    import_script = (
+                        f"cd {OTT_API_DIR} && "
+                        "if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi && "
+                        "DB_PASS_FILE=/opt/nioxon/config/db.pass && "
+                        "if [ ! -f \"$DB_PASS_FILE\" ]; then printf 'A1!a%s' \"$(openssl rand -hex 20)\" > \"$DB_PASS_FILE\"; chmod 600 \"$DB_PASS_FILE\"; fi && "
+                        "DB_PASS=$(cat \"$DB_PASS_FILE\") && "
+                        "mysql --protocol=socket -u root -e \"CREATE DATABASE IF NOT EXISTS nioxplay CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE USER IF NOT EXISTS 'nioxplay'@'localhost' IDENTIFIED BY '${DB_PASS}'; ALTER USER 'nioxplay'@'localhost' IDENTIFIED BY '${DB_PASS}'; GRANT ALL PRIVILEGES ON nioxplay.* TO 'nioxplay'@'localhost'; FLUSH PRIVILEGES;\" && "
+                        "sed -i -E '/^(APP_NAME|APP_ENV|APP_DEBUG|APP_URL|IS_BUS_SERVER|EDGE_LAN_IP|CLOUD_SERVER_URL|CLOUD_SYNC_TOKEN|DB_CONNECTION|DB_HOST|DB_PORT|DB_DATABASE|DB_USERNAME|DB_PASSWORD|CACHE_STORE|CACHE_DRIVER|SESSION_DRIVER|QUEUE_CONNECTION|REDIS_HOST|NIOXADS_DEVICE_ID|NIOXADS_API_TOKEN|NIOXADS_DEVICE_TOKEN|BUS_ID)=/d' .env && "
+                        "cat >> .env <<EOF\n"
+                        "APP_NAME=NioxPlay-API\nAPP_ENV=production\nAPP_DEBUG=false\n"
+                        f"APP_URL=http://api.{site_domain}\nIS_BUS_SERVER=true\nEDGE_LAN_IP={lan_ip}\n"
+                        "CLOUD_SERVER_URL=https://nioxplay.nioxon.cloud\nCLOUD_SYNC_TOKEN=NioxPlayToken16052025April\n"
+                        "DB_CONNECTION=mysql\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_DATABASE=nioxplay\nDB_USERNAME=nioxplay\nDB_PASSWORD=${DB_PASS}\n"
+                        "CACHE_STORE=redis\nCACHE_DRIVER=redis\nSESSION_DRIVER=redis\nQUEUE_CONNECTION=redis\nREDIS_HOST=127.0.0.1\n"
+                        "EOF\n"
+                        "grep -q '^APP_KEY=base64:' .env || sudo -u www-data php artisan key:generate --force && "
+                        "sudo -u www-data php artisan storage:link 2>/dev/null || true && "
+                        "sudo -u www-data php artisan migrate --force && "
+                        "chown -R www-data:www-data /var/www/nioxplay /opt/nioxon/media"
+                    )
+                    rc, out = run_remote_ssh(target_ip, ssh_user, key_path, import_script, ssh_password, use_sudo=True, timeout_sec=120)
+                    append_clone_log(out[-1500:], ssh_password)
+                    if rc != 0:
+                        raise RuntimeError("Secondary DB setup/migration failed.")
+
+                    # Push catalog SQL dump and import
+                    rc, out = run_rsync_with_progress(
+                        str(dump_path), f"{ssh_user}@{target_ip}:/tmp/nioxon_clone_catalog.sql",
+                        key_path, ssh_user, ssh_password, 90, 4, "Catalog DB",
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"Catalog SQL transfer failed: {out}")
+
+                    load_sql_cmd = (
+                        "DB_PASS=$(cat /opt/nioxon/config/db.pass) && "
+                        "mysql -unioxplay -p\"$DB_PASS\" -h 127.0.0.1 nioxplay < /tmp/nioxon_clone_catalog.sql && "
+                        "rm -f /tmp/nioxon_clone_catalog.sql && "
+                        f"sudo -u www-data php {OTT_API_DIR}/artisan cache:clear && "
+                        f"sudo -u www-data php {OTT_API_DIR}/artisan config:clear"
+                    )
+                    rc, out = run_remote_ssh(target_ip, ssh_user, key_path, load_sql_cmd, ssh_password, use_sudo=True, timeout_sec=60)
+                    if rc != 0:
+                        raise RuntimeError(f"Catalog SQL import failed: {out}")
+                    append_clone_log("✔ Catalog database cloned (Unassigned Stock mode — bus linking cleared).", ssh_password)
+
+            # 6. Write Secondary Nginx vhosts, captive redirect, monitoring & finalize 192.168.1.2
+            update_clone_progress("6/6 Finalizing Nginx, Captive DNS & LAN Identity", 95, "")
+            finalize_cmd = (
+                "bash /opt/nioxon/provision/12-redirect.sh && "
+                "bash /opt/nioxon/provision/15-monitoring.sh && "
+                "bash /opt/nioxon/provision/16-maintenance.sh && "
+                # Ensure Nginx sites for API & Frontend exist
+                "APP_SOURCE_TYPE=local bash -c '"
+                "  sed -n \"/^# 7\\. Nginx Virtual Host/,$p\" /opt/nioxon/provision/13-ott-api.sh > /tmp/nx_api_nginx.sh && "
+                "  SITE_DOMAIN=" + shlex.quote(env_map.get("SITE_DOMAIN", "nioxplay.lan")) + " LAN_IP=" + shlex.quote(env_map.get("LAN_IP", "192.168.1.2")) + " API_DIR=/var/www/nioxplay/api bash /tmp/nx_api_nginx.sh && "
+                "  sed -n \"/^# 3\\. Nginx Virtual Host/,$p\" /opt/nioxon/provision/14-niox-play.sh > /tmp/nx_web_nginx.sh && "
+                "  SITE_DOMAIN=" + shlex.quote(env_map.get("SITE_DOMAIN", "nioxplay.lan")) + " LAN_IP=" + shlex.quote(env_map.get("LAN_IP", "192.168.1.2")) + " FRONTEND_DIR=/var/www/nioxplay/frontend bash /tmp/nx_web_nginx.sh && "
+                "  rm -f /tmp/nx_api_nginx.sh /tmp/nx_web_nginx.sh"
+                "' && "
+                "ln -sf /opt/nioxon/bin/nioxon /usr/local/bin/nioxon && chmod +x /opt/nioxon/bin/nioxon && "
+                "systemctl restart php8.3-fpm nginx redis-server supervisor"
+            )
+            rc, out = run_remote_ssh(target_ip, ssh_user, key_path, finalize_cmd, ssh_password, use_sudo=True, timeout_sec=120)
+            if rc != 0:
+                append_clone_log(out[-1500:], ssh_password)
+                raise RuntimeError("Failed configuring Nginx/Services on secondary server.")
+
+            if options.get("switch_ip_on_finish", True):
+                # Apply 192.168.1.2 LAN + Dnsmasq + UFW cleanly at the very end (2s delay so SSH exit returns 0 cleanly!)
+                net_cmd = (
+                    "nohup bash -c 'sleep 2; "
+                    "bash /opt/nioxon/provision/10-lan.sh; "
+                    "bash /opt/nioxon/provision/11-dns.sh; "
+                    "bash /opt/nioxon/provision/01-security.sh' >/var/log/nioxon-clone-net.log 2>&1 &"
+                )
+                run_remote_ssh(target_ip, ssh_user, key_path, net_cmd, ssh_password, use_sudo=True, timeout_sec=20)
+                append_clone_log(f"✔ Secondary server switching to {env_map.get('LAN_IP', '192.168.1.2')} (unplug from Master LAN before booting next PC).", ssh_password)
+
+            update_clone_progress("Completed (Ready for Bus Linking)", 100, "Clone finished")
+            rc_final = 0
+        except Exception as exc:
+            err_msg = str(exc)
+            append_clone_log(f"❌ ERROR: {err_msg}", ssh_password)
+            update_clone_progress("Failed", None, "")
+        finally:
+            if dump_path.is_file():
+                try:
+                    dump_path.unlink()
+                except OSError:
+                    pass
+            finished = time.time()
+            with state_lock:
+                clone_state["running"] = False
+                clone_state["finished_at"] = finished
+                clone_state["exit_code"] = rc_final
+                clone_state["error"] = err_msg
+
+            upsert_clone_history({
+                "ip": target_ip,
+                "mac": target_mac,
+                "hostname": target_host,
+                "nic": remote_nic if "remote_nic" in locals() else "",
+                "status": "Completed (Unassigned Stock)" if rc_final == 0 else "Failed",
+                "status_kind": "ok" if rc_final == 0 else "fail",
+                "media_human": master_info.get("media_human", ""),
+                "finished_at_iso": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(finished)),
+                "note": "Ready for: sudo nioxon link-bus <KEY>" if rc_final == 0 else err_msg[:120],
+            })
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True, f"LAN clone started for {target_ip}"
+
+
 class NioxonUIHandler(BaseHTTPRequestHandler):
     server_version = "NioxonSetupUI/1.0"
 
@@ -694,6 +1479,23 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/clone/peers":
+            self.send_json(200, {"peers": discover_lan_peers()})
+            return
+
+        if path == "/api/clone/status":
+            with state_lock:
+                cstate = dict(clone_state)
+            self.send_json(
+                200,
+                {
+                    "master": get_master_info(),
+                    "clone": cstate,
+                    "history": read_clone_history(),
+                },
+            )
+            return
+
         self.send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self):
@@ -792,6 +1594,49 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": "Unsupported action"})
                 return
 
+            if not ok:
+                self.send_json(409, {"error": msg})
+                return
+            self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/clone/prepare-master":
+            ok, msg = clear_master_bus_identity()
+            self.send_json(200, {"ok": ok, "message": msg, "master": get_master_info()})
+            return
+
+        if path == "/api/clone/start":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+
+            target_ip = str(payload.get("target_ip", "")).strip()
+            ssh_user = str(payload.get("ssh_user", "")).strip()
+            ssh_password = str(payload.get("ssh_password", ""))
+            env_map = parse_runtime_env()
+            master_ip = env_map.get("LAN_IP", "192.168.1.2").strip()
+
+            try:
+                ip_obj = ipaddress.IPv4Address(target_ip)
+                if not ip_obj.is_private or target_ip == master_ip:
+                    self.send_json(400, {"error": f"Target IP must be a private LAN IP different from Master ({master_ip})."})
+                    return
+            except ipaddress.AddressValueError:
+                self.send_json(400, {"error": "Enter a valid target LAN IPv4 address."})
+                return
+
+            if not SSH_USER_RE.match(ssh_user):
+                self.send_json(400, {"error": "Enter a valid Linux SSH username (e.g., nioxplay or ubuntu)."})
+                return
+
+            options = {
+                "sync_app": bool(payload.get("sync_app", True)),
+                "sync_media": bool(payload.get("sync_media", True)),
+                "sync_db": bool(payload.get("sync_db", True)),
+                "switch_ip_on_finish": bool(payload.get("switch_ip_on_finish", True)),
+            }
+            ok, msg = start_clone_job(target_ip, ssh_user, ssh_password, options)
             if not ok:
                 self.send_json(409, {"error": msg})
                 return

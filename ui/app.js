@@ -68,8 +68,13 @@
     hide($('login-view'));
     show($('main-view'));
     loadInitialData();
+    loadClonePeers();
+    refreshCloneStatus();
     if (!pollTimer) {
-      pollTimer = setInterval(refreshStatus, 2500);
+      pollTimer = setInterval(() => {
+        refreshStatus();
+        refreshCloneStatus();
+      }, 2500);
     }
   }
 
@@ -282,6 +287,183 @@
     }
   }
 
+  function pillClassForKind(kind) {
+    if (kind === 'running') return 'pill pill-running';
+    if (kind === 'ok') return 'pill pill-ok';
+    if (kind === 'fail') return 'pill pill-fail';
+    if (kind === 'ready') return 'pill pill-ready';
+    return 'pill pill-neutral';
+  }
+
+  function renderMasterInfo(master) {
+    if (!master) return;
+    const pill = $('master-link-pill');
+    if (master.is_unlinked) {
+      pill.className = 'pill pill-ok';
+      pill.textContent = 'Empty (Golden Master Ready)';
+    } else {
+      pill.className = 'pill pill-running';
+      pill.textContent = `Linked: ${master.device_id || master.bus_id}`;
+    }
+    $('master-net-val').textContent = `${master.lan_ip || '--'} (${master.site_domain || 'nioxplay.lan'})`;
+    $('master-media-val').textContent = master.media_human || '0 B';
+    const c = master.catalog_counts || {};
+    $('master-catalog-val').textContent =
+      `M:${c.movies ?? 0} • S:${c.series ?? 0} • E:${c.episodes ?? 0} • Sl:${c.sliders ?? 0}`;
+  }
+
+  function renderClonePeers(peers) {
+    const tbody = $('clone-peers-body');
+    tbody.replaceChildren();
+    if (!peers || !peers.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'muted small';
+      td.textContent = 'No secondary servers detected on LAN yet. Connect one via Ethernet and click Scan LAN Peers.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    peers.forEach((p) => {
+      const tr = document.createElement('tr');
+
+      const tdIp = document.createElement('td');
+      tdIp.textContent = p.ip;
+      const tdHost = document.createElement('td');
+      tdHost.textContent = p.hostname || 'unknown';
+      const tdMac = document.createElement('td');
+      tdMac.textContent = p.mac || '-';
+
+      const tdSsh = document.createElement('td');
+      const sshBadge = document.createElement('span');
+      sshBadge.className = p.ssh_open ? 'pill pill-ok' : 'pill pill-neutral';
+      sshBadge.textContent = p.ssh_open ? 'Port 22 Open' : 'Closed';
+      tdSsh.appendChild(sshBadge);
+
+      const tdStatus = document.createElement('td');
+      const stBadge = document.createElement('span');
+      stBadge.className = pillClassForKind(p.status_kind);
+      stBadge.textContent = p.clone_status || 'Discovered';
+      tdStatus.appendChild(stBadge);
+
+      const tdAct = document.createElement('td');
+      if (!p.is_ap) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-secondary btn-sm';
+        btn.textContent = 'Select';
+        btn.addEventListener('click', () => {
+          $('clone-target-ip').value = p.ip;
+          $('clone-ssh-pass').focus();
+        });
+        tdAct.appendChild(btn);
+      } else {
+        tdAct.textContent = '-';
+      }
+
+      tr.append(tdIp, tdHost, tdMac, tdSsh, tdStatus, tdAct);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderCloneHistory(history) {
+    const tbody = $('clone-history-body');
+    tbody.replaceChildren();
+    if (!history || !history.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7;
+      td.className = 'muted small';
+      td.textContent = 'No servers cloned yet.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    history.forEach((h) => {
+      const tr = document.createElement('tr');
+      const cells = [
+        h.ip || '-',
+        h.mac || '-',
+        h.nic || '-',
+        null,
+        h.media_human || '-',
+        h.finished_at_iso || '-',
+        h.note || '-',
+      ];
+      cells.forEach((val, idx) => {
+        const td = document.createElement('td');
+        if (idx === 3) {
+          const badge = document.createElement('span');
+          badge.className = pillClassForKind(h.status_kind);
+          badge.textContent = h.status || '-';
+          td.appendChild(badge);
+        } else {
+          td.textContent = val;
+        }
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function loadClonePeers() {
+    if (!csrfToken) return;
+    try {
+      const res = await apiGet('/api/clone/peers');
+      renderClonePeers(res.peers || []);
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  async function refreshCloneStatus() {
+    if (!csrfToken) return;
+    try {
+      const data = await apiGet('/api/clone/status');
+      renderMasterInfo(data.master);
+      renderCloneHistory(data.history || []);
+
+      const c = data.clone || {};
+      const pill = $('clone-status-pill');
+      $('start-clone-btn').disabled = Boolean(c.running);
+      $('clone-active-target').textContent = c.target_ip || '--';
+      $('clone-active-phase').textContent = c.phase || 'Idle';
+      const pct = Number(c.percent || 0);
+      $('clone-progress-fill').style.width = `${pct}%`;
+      $('clone-pct-label').textContent = `${pct}%`;
+      $('clone-transfer-stats').textContent = c.transfer_stats || '--';
+
+      if (c.running) {
+        pill.className = 'pill pill-running';
+        pill.textContent = `Cloning ${pct}%`;
+        loadClonePeers();
+      } else if (c.exit_code === 0) {
+        pill.className = 'pill pill-ok';
+        pill.textContent = 'Completed';
+      } else if (c.exit_code !== null && c.exit_code !== undefined) {
+        pill.className = 'pill pill-fail';
+        pill.textContent = 'Failed';
+      } else {
+        pill.className = 'pill pill-neutral';
+        pill.textContent = 'Idle';
+      }
+
+      if (c.error) {
+        $('clone-error-box').textContent = c.error;
+        show($('clone-error-box'));
+      } else {
+        hide($('clone-error-box'));
+      }
+
+      $('clone-log-viewer').textContent = c.log || 'No active clone logs yet.';
+    } catch {
+      // Handled by apiGet on 401
+    }
+  }
+
   function collectConfigPayload() {
     return {
       PROJECT_NAME: $('project-name').value.trim(),
@@ -434,6 +616,48 @@
   });
 
   $('refresh-status-btn').addEventListener('click', refreshStatus);
+
+  $('scan-peers-btn').addEventListener('click', async () => {
+    await loadClonePeers();
+    showToast('Scanned LAN for connected secondary servers.');
+  });
+
+  $('prepare-master-btn').addEventListener('click', () => {
+    openConfirmModal(
+      'Clear Bus Linking on Master Server?',
+      'This removes NIOXADS_DEVICE_ID, tokens, BUS_ID, and local ad_logs on this Master server so it remains a clean Unassigned Golden Master for cloning.',
+      async () => {
+        try {
+          const res = await apiPost('/api/clone/prepare-master', {});
+          renderMasterInfo(res.master);
+          showToast(res.message || 'Master bus identity cleared.');
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      }
+    );
+  });
+
+  $('clone-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearToast();
+    try {
+      const res = await apiPost('/api/clone/start', {
+        target_ip: $('clone-target-ip').value.trim(),
+        ssh_user: $('clone-ssh-user').value.trim(),
+        ssh_password: $('clone-ssh-pass').value,
+        sync_app: $('clone-opt-app').checked,
+        sync_media: $('clone-opt-media').checked,
+        sync_db: $('clone-opt-db').checked,
+        switch_ip_on_finish: $('clone-opt-ip').checked,
+      });
+      showToast(res.message || 'LAN cloning started.');
+      await refreshCloneStatus();
+      await loadClonePeers();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
 
   // Initial session check
   (async () => {

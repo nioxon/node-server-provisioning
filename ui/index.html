@@ -46,6 +46,7 @@
         <button type="button" class="tab" data-tab="installer">2. Installer &amp; Logs</button>
         <button type="button" class="tab" data-tab="dashboard">3. Status &amp; Tools</button>
         <button type="button" class="tab" data-tab="guide">4. EAP225 Guide</button>
+        <button type="button" class="tab" data-tab="cloner">5. LAN Cloner</button>
       </nav>
 
       <div id="global-toast" class="alert hidden" role="status"></div>
@@ -239,6 +240,145 @@
             <li><strong>USB Wi-Fi Subnet Rule:</strong> Make sure the upstream hotspot/router does <strong>not</strong> use <code>192.168.1.x</code> (use <code>192.168.0.x</code>, <code>192.168.43.x</code>, <code>172.20.10.x</code>, or <code>10.x.x.x</code>).</li>
             <li><strong>Data Protection:</strong> <code>net.ipv4.ip_forward = 0</code> and captive DNS keep passenger phones local-only—only the server uses the USB Wi-Fi internet for cloud sync and updates.</li>
           </ol>
+        </div>
+      </section>
+
+      <!-- Tab 5: LAN Fleet Cloner -->
+      <section id="tab-cloner" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Master Golden Server Readiness</h2>
+              <p class="muted small">Keep bus linking empty on the Master server so all cloned PCs stay unassigned stock until installed on a bus.</p>
+            </div>
+            <div class="row-actions">
+              <span id="master-link-pill" class="pill pill-neutral">Checking...</span>
+              <button id="prepare-master-btn" type="button" class="btn btn-secondary btn-sm">Clear Bus Linking</button>
+            </div>
+          </div>
+          <div class="grid-3 mt-sm">
+            <div class="stat-box">
+              <span class="muted small">Master LAN IP / Domain</span>
+              <strong id="master-net-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Offline Media Ready</span>
+              <strong id="master-media-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Catalog Tables</span>
+              <strong id="master-catalog-val">--</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <div>
+              <h2>Secondary Servers Connected via LAN</h2>
+              <p class="muted small">Plug a blank Ubuntu server into the Ethernet switch/port. Dnsmasq DHCP assigns a LAN IP and detects SSH port 22 automatically.</p>
+            </div>
+            <button id="scan-peers-btn" type="button" class="btn btn-primary btn-sm">Scan LAN Peers</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>LAN IP</th>
+                  <th>Hostname</th>
+                  <th>MAC Address</th>
+                  <th>SSH</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="clone-peers-body">
+                <tr><td colspan="6" class="muted small">Click "Scan LAN Peers" to discover connected servers.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-md">
+          <form id="clone-form" class="card stack-sm">
+            <h2>Clone Master → Secondary Server</h2>
+            <div class="row-2">
+              <label class="field">
+                <span>Secondary Server IP</span>
+                <input id="clone-target-ip" type="text" required placeholder="e.g. 192.168.1.142 or 192.168.1.3">
+              </label>
+              <label class="field">
+                <span>SSH Username</span>
+                <input id="clone-ssh-user" type="text" value="nioxplay" required>
+              </label>
+            </div>
+            <label class="field">
+              <span>SSH / Sudo Password</span>
+              <input id="clone-ssh-pass" type="password" placeholder="Secondary server Linux password">
+            </label>
+            <label class="checkbox-row">
+              <input id="clone-opt-app" type="checkbox" checked>
+              <span>Sync OTT API, Vue Frontend &amp; Nginx/Services</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="clone-opt-media" type="checkbox" checked>
+              <span>Stream All Offline Media Files over Gigabit LAN</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="clone-opt-db" type="checkbox" checked>
+              <span>Clone Catalog Database (Unassigned Stock — no Bus ID)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="clone-opt-ip" type="checkbox" checked>
+              <span>Switch Secondary LAN IP to <code>192.168.1.2</code> after completion</span>
+            </label>
+            <div class="wizard-footer">
+              <button id="start-clone-btn" type="submit" class="btn btn-primary">Start Cloning Over LAN</button>
+            </div>
+          </form>
+
+          <div class="card stack-sm">
+            <div class="card-header">
+              <h2>Live Cloning Progress</h2>
+              <span id="clone-status-pill" class="pill pill-neutral">Idle</span>
+            </div>
+            <div class="muted small">Target: <strong id="clone-active-target">--</strong></div>
+            <div class="muted small">Phase: <strong id="clone-active-phase">Idle</strong></div>
+            <div class="progress-track">
+              <div id="clone-progress-fill" class="progress-fill"></div>
+            </div>
+            <div class="row-actions" style="justify-content: space-between;">
+              <span id="clone-pct-label" class="small muted">0%</span>
+              <span id="clone-transfer-stats" class="small muted">--</span>
+            </div>
+            <div id="clone-error-box" class="alert alert-error hidden"></div>
+            <pre id="clone-log-viewer" class="log-box" style="max-height: 210px;">No active clone logs yet.</pre>
+          </div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <h2>Cloned Server History (Stock Ready for Bus Linking)</h2>
+            <span class="muted small">When installed on a bus later, run: <code>sudo nioxon link-bus NX-XXXXXX</code></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>IP</th>
+                  <th>MAC</th>
+                  <th>NIC</th>
+                  <th>Status</th>
+                  <th>Media</th>
+                  <th>Completed At</th>
+                  <th>Note</th>
+                </tr>
+              </thead>
+              <tbody id="clone-history-body">
+                <tr><td colspan="7" class="muted small">No servers cloned yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
     </div>
