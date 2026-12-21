@@ -209,24 +209,33 @@ cat > "$CAPTIVE_DIR/index.html" <<EOF
     </div>
     <div class="logo">🎬</div>
     <h1>NioxPlay In-Bus</h1>
-    <p>Stream high-definition movies, music, and shows with <strong>zero mobile data</strong> and <strong>zero buffering</strong>.</p>
+    <p id="platform-subtitle">Stream high-definition movies, music, and shows with <strong>zero mobile data</strong> and <strong>zero buffering</strong>.</p>
     
     <div class="actions">
-      <!-- Direct Offline APK Download for Android users -->
-      <a href="/nioxplay.apk" class="btn btn-primary" download="nioxplay.apk">
-        <span>🤖</span>
+      <!-- Android: Play Store + Direct Offline APK Fallback -->
+      <a id="playstore-btn" href="market://details?id=com.nioxon.nioxplay&hl=en_IN" class="btn btn-primary" style="display:none;">
+        <span>▶️</span>
         <div>
-          <div>Download Android App</div>
-          <span class="btn-subtext">Fastest experience • Offline APK</span>
+          <div>Get App on Google Play</div>
+          <span class="btn-subtext">Recommended for Android (uses Mobile Data to install)</span>
         </div>
       </a>
 
-      <!-- Instant Web Player for iOS / Laptops / Browser users -->
-      <a href="http://${SITE_DOMAIN}" class="btn btn-secondary">
+      <!-- Direct Offline APK Download for Android users without mobile data -->
+      <a id="apk-btn" href="/nioxplay.apk" class="btn btn-secondary" download="nioxplay.apk">
+        <span>🤖</span>
+        <div>
+          <div>Download Offline APK (0 Data)</div>
+          <span class="btn-subtext">Direct install directly from bus server</span>
+        </div>
+      </a>
+
+      <!-- Instant Web Player for iOS / Browser users -->
+      <a id="browser-btn" href="http://${LAN_IP:-192.168.1.2}" class="btn btn-secondary">
         <span>🌐</span>
         <div>
-          <div>Open Web Player</div>
-          <span class="btn-subtext">iPhone, iPad & Browser</span>
+          <div id="browser-btn-title">Watch in Browser</div>
+          <span class="btn-subtext" id="browser-btn-sub">iPhone, iPad &amp; Laptop Web Player</span>
         </div>
       </a>
     </div>
@@ -238,11 +247,62 @@ cat > "$CAPTIVE_DIR/index.html" <<EOF
     </div>
 
     <div class="footer-note">
-      Already connected to in-bus Wi-Fi
+      Connected to NIOXON In-Bus Wi-Fi &bull; WhatsApp &amp; UPI keep working on Mobile Data
       <br>
       <a href="/ca.crt">Install Root CA Certificate</a>
     </div>
   </div>
+
+  <script>
+    (function () {
+      var ua = navigator.userAgent || '';
+      var isAndroid = /Android/i.test(ua);
+      var isIOS = /iPhone|iPad|iPod/i.test(ua);
+      var playBtn = document.getElementById('playstore-btn');
+      var apkBtn = document.getElementById('apk-btn');
+      var browserBtn = document.getElementById('browser-btn');
+      var browserTitle = document.getElementById('browser-btn-title');
+      var browserSub = document.getElementById('browser-btn-sub');
+      var subtitle = document.getElementById('platform-subtitle');
+      var webUrl = 'http://${LAN_IP:-192.168.1.2}';
+
+      if (isIOS) {
+        if (apkBtn) apkBtn.style.display = 'none';
+        if (browserBtn) {
+          browserBtn.className = 'btn btn-primary';
+          browserBtn.href = webUrl;
+        }
+        if (browserTitle) browserTitle.textContent = 'Open NioxPlay in Safari';
+        if (browserSub) browserSub.textContent = 'Redirecting to ' + webUrl + ' ...';
+        if (subtitle) subtitle.innerHTML = 'iPhone/iPad detected — opening NioxPlay Web Player in your browser...';
+        setTimeout(function () {
+          window.location.replace(webUrl);
+        }, 1200);
+      } else if (isAndroid) {
+        if (playBtn) playBtn.style.display = 'flex';
+        if (subtitle) subtitle.innerHTML = 'Android detected — redirecting to Google Play Store for <strong>NioxPlay</strong> (other apps keep using Mobile Data).';
+        var playWebUrl = 'https://play.google.com/store/apps/details?id=com.nioxon.nioxplay&hl=en_IN';
+        var playIntentUrl = 'market://details?id=com.nioxon.nioxplay&hl=en_IN';
+        if (playBtn) {
+          playBtn.addEventListener('click', function () {
+            setTimeout(function () {
+              if (document.visibilityState === 'visible') {
+                window.location.href = playWebUrl;
+              }
+            }, 900);
+          });
+        }
+        setTimeout(function () {
+          window.location.href = playIntentUrl;
+          setTimeout(function () {
+            if (document.visibilityState === 'visible') {
+              window.location.href = playWebUrl;
+            }
+          }, 1200);
+        }, 1200);
+      }
+    })();
+  </script>
 </body>
 </html>
 EOF
@@ -252,44 +312,39 @@ cat > /etc/nginx/sites-available/captive <<EOF
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
-    server_name _;
+    server_name captive.${SITE_DOMAIN} _;
     root /var/www/captive;
     index index.html;
 
     # =========================================================================
-    # 🔇 SILENT WI-FI CONNECTIVITY PROBES (Stops intrusive Android CNA popups)
+    # 🚌 SPLIT-NETWORK CAPTIVE PORTAL PROBES
+    # Inform Android/iOS this Wi-Fi has no internet so WhatsApp/UPI/Play Store
+    # stay on 4G/5G Mobile Data while directing user to Play Store / Safari!
     # =========================================================================
-    
-    # Android & ChromeOS: Respond with 204 No Content so OS stays connected silently
-    # without displaying "Sign in to network" or blocking the Android app's sockets.
     location = /generate_204 {
-        return 204;
+        return 302 http://captive.${SITE_DOMAIN}/;
     }
     location = /gen_204 {
-        return 204;
+        return 302 http://captive.${SITE_DOMAIN}/;
     }
     location = /check_network_status.txt {
-        return 204;
+        return 302 http://captive.${SITE_DOMAIN}/;
     }
 
-    # Microsoft Windows NCSI: Return expected text so Windows detects network readiness
+    # Microsoft Windows NCSI
     location = /connecttest.txt {
-        default_type text/plain;
-        return 200 "Microsoft Connect Test\n";
+        return 302 http://captive.${SITE_DOMAIN}/;
     }
     location = /ncsi.txt {
-        default_type text/plain;
-        return 200 "Microsoft NCSI\n";
+        return 302 http://captive.${SITE_DOMAIN}/;
     }
 
-    # Apple iOS & macOS CNA Probes: Return standard Success body so iPhones stay connected
+    # Apple iOS & macOS CNA Probes -> triggers browser / captive page
     location = /hotspot-detect.html {
-        default_type text/html;
-        return 200 '<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>';
+        return 302 http://captive.${SITE_DOMAIN}/;
     }
     location = /library/test/success.html {
-        default_type text/html;
-        return 200 '<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>';
+        return 302 http://captive.${SITE_DOMAIN}/;
     }
 
     # =========================================================================
