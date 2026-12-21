@@ -37,6 +37,7 @@ FAILED_STEP_FILE = CONFIG_DIR / "failed.step"
 LOG_FILE = CONFIG_DIR / "provision.log"
 CLONE_HISTORY_FILE = CONFIG_DIR / "clone_history.json"
 CLONE_KEY_FILE = CONFIG_DIR / "clone_id_ed25519"
+WIFI_NETPLAN_FILE = Path("/etc/netplan/60-nioxon-wifi.yaml")
 NIOXON_BIN = BASE_DIR / "bin" / "nioxon"
 OTT_API_DIR = Path("/var/www/nioxplay/api")
 FRONTEND_DIR = Path("/var/www/nioxplay/frontend")
@@ -1310,6 +1311,191 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
     return True, f"LAN clone started for {target_ip}"
 
 
+# ---------------- Netplan Wi-Fi Manager Helpers ----------------
+def yaml_dq(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        inner = s[1:-1]
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
+    if len(s) >= 2 and s.startswith("'") and s.endswith("'"):
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def read_wifi_netplan() -> dict:
+    """Parse /etc/netplan/60-nioxon-wifi.yaml without external PyYAML dependency."""
+    result = {"iface": "", "access_points": {}}
+    if not WIFI_NETPLAN_FILE.is_file():
+        return result
+
+    try:
+        lines = WIFI_NETPLAN_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+
+    in_wifis = False
+    in_aps = False
+    current_ssid = None
+    iface_indent = None
+    ap_indent = None
+
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+
+        if indent == 2 and stripped == "wifis:":
+            in_wifis = True
+            in_aps = False
+            continue
+        if indent <= 2 and stripped != "wifis:":
+            in_wifis = False
+            in_aps = False
+            continue
+        if not in_wifis:
+            continue
+
+        if iface_indent is None or indent <= iface_indent:
+            if stripped.endswith(":") and stripped != "access-points:":
+                result["iface"] = unquote_yaml_scalar(stripped[:-1])
+                iface_indent = indent
+                in_aps = False
+                current_ssid = None
+                continue
+
+        if stripped == "access-points:":
+            in_aps = True
+            ap_indent = None
+            current_ssid = None
+            continue
+
+        if in_aps:
+            if ap_indent is None:
+                ap_indent = indent
+            if indent == ap_indent and ":" in stripped:
+                key_part, rest = stripped.split(":", 1)
+                current_ssid = unquote_yaml_scalar(key_part)
+                if current_ssid:
+                    result["access_points"][current_ssid] = ""
+                if rest.strip() == "{}":
+                    current_ssid = None
+            elif current_ssid and indent > ap_indent and stripped.startswith("password:"):
+                pw_raw = stripped.split(":", 1)[1].strip()
+                result["access_points"][current_ssid] = unquote_yaml_scalar(pw_raw)
+
+    return result
+
+
+def build_wifi_netplan_yaml(iface: str, access_points: dict, mask_passwords: bool = False) -> str:
+    lines = [
+        "network:",
+        "  version: 2",
+        "  renderer: NetworkManager",
+        "  wifis:",
+        f"    {iface}:",
+        "      optional: true",
+        "      dhcp4: true",
+        "      dhcp6: false",
+    ]
+    if access_points:
+        lines.append("      access-points:")
+        for ssid, pw in access_points.items():
+            if pw:
+                shown_pw = "***REDACTED***" if mask_passwords else pw
+                lines.append(f"        {yaml_dq(ssid)}:")
+                lines.append(f"          password: {yaml_dq(shown_pw)}")
+            else:
+                lines.append(f"        {yaml_dq(ssid)}: {{}}")
+    else:
+        lines.append("      access-points: {}")
+    return "\n".join(lines) + "\n"
+
+
+def apply_wifi_netplan(iface: str, access_points: dict) -> tuple:
+    if not IFACE_RE.match(iface):
+        return False, "Select a valid USB Wi-Fi interface."
+
+    WIFI_NETPLAN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    yaml_text = build_wifi_netplan_yaml(iface, access_points, mask_passwords=False)
+    tmp_file = WIFI_NETPLAN_FILE.with_suffix(".yaml.tmp")
+    try:
+        tmp_file.write_text(yaml_text, encoding="utf-8")
+        os.chmod(tmp_file, 0o600)
+        os.replace(tmp_file, WIFI_NETPLAN_FILE)
+    except OSError as exc:
+        return False, f"Failed writing {WIFI_NETPLAN_FILE}: {exc}"
+
+    run_cmd(["rfkill", "unblock", "wifi"], timeout=5)
+    run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+    run_cmd(["nmcli", "device", "set", iface, "managed", "yes"], timeout=5)
+    run_cmd(["nmcli", "connection", "delete", "nioxon-wan"], timeout=5)
+
+    rc, out, err = run_cmd(["netplan", "generate"], timeout=15)
+    if rc != 0:
+        return False, f"netplan generate failed: {(err or out).strip()}"
+
+    rc, out, err = run_cmd(["netplan", "apply"], timeout=25)
+    if rc != 0:
+        return False, f"netplan apply failed: {(err or out).strip()}"
+
+    return True, f"Saved Netplan config ({WIFI_NETPLAN_FILE}) and applied."
+
+
+def get_wifi_status_payload(scan: bool = False, requested_iface: str = "") -> dict:
+    env_map = parse_runtime_env()
+    _, wifis = detect_interfaces()
+    saved_np = read_wifi_netplan()
+
+    active_iface = requested_iface.strip() or saved_np.get("iface") or env_map.get("WIFI_IFACE", "")
+    if not active_iface and wifis:
+        active_iface = wifis[0]["name"]
+
+    networks = scan_wifi_networks(active_iface) if scan else []
+    active_ssid = ""
+    for net in networks:
+        if net.get("active"):
+            active_ssid = net["ssid"]
+            break
+    if not active_ssid and active_iface:
+        rc, out, _ = run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID,DEVICE", "device", "wifi"], timeout=6)
+        if rc == 0:
+            for row in out.splitlines():
+                parts = row.split(":")
+                if len(parts) >= 3 and parts[0] == "yes" and parts[2] == active_iface:
+                    active_ssid = parts[1]
+                    break
+
+    wan_ip = get_iface_ipv4(active_iface) if active_iface else ""
+    lan_ip = env_map.get("LAN_IP", "192.168.1.2")
+    overlap = bool(wan_ip and lan_ip and wan_ip.split("/")[0].rsplit(".", 1)[0] == lan_ip.rsplit(".", 1)[0])
+
+    saved_list = [
+        {"ssid": s, "has_password": bool(pw), "active": (s == active_ssid)}
+        for s, pw in saved_np.get("access_points", {}).items()
+    ]
+    preview_yaml = ""
+    if WIFI_NETPLAN_FILE.is_file() and saved_np.get("iface"):
+        preview_yaml = build_wifi_netplan_yaml(saved_np["iface"], saved_np["access_points"], mask_passwords=True)
+
+    return {
+        "wifis": wifis,
+        "active_iface": active_iface,
+        "active_ssid": active_ssid,
+        "wan_ip": wan_ip,
+        "subnet_overlap": overlap,
+        "netplan_file": str(WIFI_NETPLAN_FILE),
+        "saved_networks": saved_list,
+        "netplan_yaml_preview": preview_yaml,
+        "networks": networks,
+    }
+
+
 class NioxonUIHandler(BaseHTTPRequestHandler):
     server_version = "NioxonSetupUI/1.0"
 
@@ -1496,6 +1682,13 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/wifi/status":
+            qs = urllib.parse.parse_qs(parsed.query)
+            scan = qs.get("scan", ["0"])[0] == "1"
+            iface = qs.get("wifi_iface", [""])[0].strip()
+            self.send_json(200, get_wifi_status_payload(scan=scan, requested_iface=iface))
+            return
+
         self.send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self):
@@ -1641,6 +1834,93 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(409, {"error": msg})
                 return
             self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/wifi/save":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+
+            iface = str(payload.get("wifi_iface", "")).strip()
+            ssid = str(payload.get("ssid", "")).strip()
+            password = str(payload.get("password", ""))
+            open_network = bool(payload.get("open_network", False))
+            replace_all = bool(payload.get("replace_all", False))
+
+            if not IFACE_RE.match(iface):
+                self.send_json(400, {"error": "Select a valid USB Wi-Fi interface."})
+                return
+            if not ssid or len(ssid) > 32 or any(ch in ssid for ch in ("\r", "\n", "\0")):
+                self.send_json(400, {"error": "Enter a valid Wi-Fi SSID (1-32 characters)."})
+                return
+            if len(password) > 63 or any(ch in password for ch in ("\r", "\n", "\0")):
+                self.send_json(400, {"error": "Wi-Fi password must be 63 characters or fewer with no line breaks."})
+                return
+
+            existing_env = parse_runtime_env()
+            if iface == existing_env.get("LAN_IFACE", ""):
+                self.send_json(400, {"error": "USB Wi-Fi interface cannot be the same as LAN_IFACE."})
+                return
+
+            saved_np = read_wifi_netplan()
+            aps = {} if replace_all else dict(saved_np.get("access_points", {}))
+            if open_network:
+                aps[ssid] = ""
+            elif password != "":
+                aps[ssid] = password
+            elif ssid not in aps:
+                aps[ssid] = ""
+
+            ok, msg = apply_wifi_netplan(iface, aps)
+            if not ok:
+                self.send_json(500, {"error": msg})
+                return
+
+            # Keep runtime.env synced with active Wi-Fi settings
+            existing_env["WIFI_IFACE"] = iface
+            existing_env["WIFI_SSID"] = ssid
+            existing_env["WIFI_PASSWORD"] = aps.get(ssid, "")
+            save_runtime_env(existing_env)
+
+            status_payload = get_wifi_status_payload(scan=False, requested_iface=iface)
+            self.send_json(200, {"ok": True, "message": msg, "wifi": status_payload})
+            return
+
+        if path == "/api/wifi/forget":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            ssid = str(payload.get("ssid", "")).strip()
+            saved_np = read_wifi_netplan()
+            aps = dict(saved_np.get("access_points", {}))
+            if ssid not in aps:
+                self.send_json(404, {"error": f"SSID '{ssid}' is not in Netplan."})
+                return
+            del aps[ssid]
+            iface = saved_np.get("iface") or parse_runtime_env().get("WIFI_IFACE", "")
+            if aps and iface and IFACE_RE.match(iface):
+                ok, msg = apply_wifi_netplan(iface, aps)
+                if not ok:
+                    self.send_json(500, {"error": msg})
+                    return
+            else:
+                if WIFI_NETPLAN_FILE.is_file():
+                    WIFI_NETPLAN_FILE.unlink()
+                run_cmd(["netplan", "generate"], timeout=10)
+                run_cmd(["netplan", "apply"], timeout=20)
+                msg = f"Removed '{ssid}' and cleared {WIFI_NETPLAN_FILE}."
+
+            existing_env = parse_runtime_env()
+            if existing_env.get("WIFI_SSID") == ssid:
+                next_ssid = next(iter(aps.keys()), "")
+                existing_env["WIFI_SSID"] = next_ssid
+                existing_env["WIFI_PASSWORD"] = aps.get(next_ssid, "") if next_ssid else ""
+                save_runtime_env(existing_env)
+
+            status_payload = get_wifi_status_payload(scan=False, requested_iface=iface)
+            self.send_json(200, {"ok": True, "message": msg, "wifi": status_payload})
             return
 
         if path == "/api/wifi-test":

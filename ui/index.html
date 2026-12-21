@@ -47,6 +47,7 @@
         <button type="button" class="tab" data-tab="dashboard">3. Status &amp; Tools</button>
         <button type="button" class="tab" data-tab="guide">4. EAP225 Guide</button>
         <button type="button" class="tab" data-tab="cloner">5. LAN Cloner</button>
+        <button type="button" class="tab" data-tab="wifi">6. Wi-Fi (Netplan)</button>
       </nav>
 
       <div id="global-toast" class="alert hidden" role="status"></div>
@@ -378,6 +379,105 @@
                 <tr><td colspan="7" class="muted small">No servers cloned yet.</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 6: Netplan Wi-Fi Manager -->
+      <section id="tab-wifi" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>USB Wi-Fi Connection Status (Server-Only Internet)</h2>
+              <p class="muted small">Scan nearby hotspots, enter password, and save persistently into <code>/etc/netplan/60-nioxon-wifi.yaml</code>.</p>
+            </div>
+            <div class="row-actions">
+              <button id="wm-scan-btn" type="button" class="btn btn-primary btn-sm">Scan Wi-Fi SSIDs</button>
+              <button id="wm-test-btn" type="button" class="btn btn-ghost btn-sm">Test Internet</button>
+            </div>
+          </div>
+          <div class="grid-3 mt-sm">
+            <div class="stat-box">
+              <span class="muted small">USB Wi-Fi Adapter</span>
+              <strong id="wm-stat-iface">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Connected SSID</span>
+              <strong id="wm-stat-ssid">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">WAN IPv4 / Subnet</span>
+              <strong id="wm-stat-ip">--</strong>
+            </div>
+          </div>
+          <div id="wm-subnet-warn" class="alert alert-error hidden mt-sm"></div>
+        </div>
+
+        <div class="grid-2 mt-md">
+          <div class="card stack-sm">
+            <div class="card-header">
+              <h2>1. Select Available Wi-Fi Network</h2>
+              <span class="muted small">Click a network to fill SSID</span>
+            </div>
+            <div id="wm-scan-results" class="wifi-list" style="max-height: 290px;">
+              <div class="muted small">Click "Scan Wi-Fi SSIDs" to list nearby Wi-Fi networks.</div>
+            </div>
+          </div>
+
+          <form id="wm-save-form" class="card stack-sm">
+            <h2>2. Save &amp; Apply in Netplan</h2>
+            <label class="field">
+              <span>USB Wi-Fi Adapter</span>
+              <select id="wm-iface" required></select>
+            </label>
+            <label class="field">
+              <span>Selected / Custom SSID</span>
+              <input id="wm-ssid" type="text" maxlength="32" required placeholder="Select from list or type SSID">
+            </label>
+            <label class="field">
+              <span>Wi-Fi Password</span>
+              <input id="wm-password" type="password" maxlength="63" placeholder="Enter Wi-Fi password">
+            </label>
+            <label class="checkbox-row">
+              <input id="wm-open-net" type="checkbox">
+              <span>Open network (no password)</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="wm-replace-all" type="checkbox">
+              <span>Replace other saved SSIDs in Netplan (keep only this one)</span>
+            </label>
+            <div class="wizard-footer">
+              <button id="wm-save-btn" type="submit" class="btn btn-primary">Save to Netplan &amp; Connect</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="grid-2 mt-md">
+          <div class="card stack-sm">
+            <h2>Saved Wi-Fi Networks in Netplan</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>SSID</th>
+                    <th>Security</th>
+                    <th>State</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="wm-saved-body">
+                  <tr><td colspan="4" class="muted small">No SSIDs saved in <code>/etc/netplan/60-nioxon-wifi.yaml</code> yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack-sm">
+            <div class="card-header">
+              <h2>Netplan Config Preview</h2>
+              <span class="muted small"><code>/etc/netplan/60-nioxon-wifi.yaml</code></span>
+            </div>
+            <pre id="wm-yaml-preview" class="log-box" style="max-height: 210px;">Not created yet.</pre>
           </div>
         </div>
       </section>

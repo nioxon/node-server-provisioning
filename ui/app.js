@@ -70,6 +70,7 @@
     loadInitialData();
     loadClonePeers();
     refreshCloneStatus();
+    loadWifiManager(false);
     if (!pollTimer) {
       pollTimer = setInterval(() => {
         refreshStatus();
@@ -656,6 +657,178 @@
       await loadClonePeers();
     } catch (err) {
       showToast(err.message, true);
+    }
+  });
+
+  // ---------------- Wi-Fi Manager (Netplan) ----------------
+  function renderWifiManager(data) {
+    const wifis = data.wifis || [];
+    const selectedIface = data.active_iface || $('wm-iface').value || '';
+    setSelectOptions($('wm-iface'), wifis, selectedIface, '-- Select USB Wi-Fi --');
+
+    $('wm-stat-iface').textContent = data.active_iface || 'Not detected';
+    $('wm-stat-ssid').textContent = data.active_ssid || 'Disconnected';
+    $('wm-stat-ip').textContent = data.wan_ip || 'No IP assigned';
+
+    const warn = $('wm-subnet-warn');
+    if (data.subnet_overlap) {
+      warn.textContent = `WARNING: USB Wi-Fi (${data.wan_ip}) overlaps LAN 192.168.1.x! Change your hotspot subnet.`;
+      show(warn);
+    } else {
+      hide(warn);
+    }
+
+    if (Array.isArray(data.networks) && data.networks.length) {
+      const box = $('wm-scan-results');
+      box.replaceChildren();
+      data.networks.forEach((net) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'wifi-item';
+
+        const left = document.createElement('span');
+        left.textContent = net.active ? `${net.ssid} (Connected)` : net.ssid;
+
+        const right = document.createElement('span');
+        right.className = 'muted small';
+        right.textContent = `${net.signal}% • ${net.security}`;
+
+        btn.append(left, right);
+        btn.addEventListener('click', () => {
+          $('wm-ssid').value = net.ssid;
+          const isOpen = !net.security || net.security === '--' || net.security.toLowerCase() === 'open';
+          $('wm-open-net').checked = isOpen;
+          if (!isOpen) $('wm-password').focus();
+        });
+        box.appendChild(btn);
+      });
+    }
+
+    const tbody = $('wm-saved-body');
+    tbody.replaceChildren();
+    const saved = data.saved_networks || [];
+    if (!saved.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      td.className = 'muted small';
+      td.textContent = 'No SSIDs saved in /etc/netplan/60-nioxon-wifi.yaml yet.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      saved.forEach((item) => {
+        const tr = document.createElement('tr');
+        const tdSsid = document.createElement('td');
+        tdSsid.textContent = item.ssid;
+
+        const tdSec = document.createElement('td');
+        tdSec.textContent = item.has_password ? 'WPA/WPA2' : 'Open';
+
+        const tdState = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = item.active ? 'pill pill-ok' : 'pill pill-neutral';
+        badge.textContent = item.active ? 'Connected' : 'Saved';
+        tdState.appendChild(badge);
+
+        const tdAct = document.createElement('td');
+        const selBtn = document.createElement('button');
+        selBtn.type = 'button';
+        selBtn.className = 'btn btn-ghost btn-sm';
+        selBtn.textContent = 'Edit';
+        selBtn.addEventListener('click', () => {
+          $('wm-ssid').value = item.ssid;
+          $('wm-open-net').checked = !item.has_password;
+          $('wm-password').focus();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-danger btn-sm';
+        delBtn.textContent = 'Forget';
+        delBtn.addEventListener('click', async () => {
+          try {
+            const res = await apiPost('/api/wifi/forget', { ssid: item.ssid });
+            renderWifiManager(res.wifi || {});
+            showToast(res.message || `Forgot ${item.ssid}`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+
+        const wrap = document.createElement('div');
+        wrap.className = 'row-actions';
+        wrap.append(selBtn, delBtn);
+        tdAct.appendChild(wrap);
+
+        tr.append(tdSsid, tdSec, tdState, tdAct);
+        tbody.appendChild(tr);
+      });
+    }
+
+    $('wm-yaml-preview').textContent = data.netplan_yaml_preview || 'Not created yet.';
+  }
+
+  async function loadWifiManager(scan = false) {
+    if (!csrfToken) return;
+    try {
+      const iface = $('wm-iface').value || '';
+      const q = new URLSearchParams({ scan: scan ? '1' : '0', wifi_iface: iface });
+      const data = await apiGet(`/api/wifi/status?${q.toString()}`);
+      renderWifiManager(data);
+      if (scan && (!data.networks || !data.networks.length)) {
+        const box = $('wm-scan-results');
+        box.replaceChildren();
+        const emptyMsg = document.createElement('div');
+        emptyMsg.className = 'muted small';
+        emptyMsg.textContent = 'No Wi-Fi networks found. Verify USB Wi-Fi dongle is plugged in.';
+        box.appendChild(emptyMsg);
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  $('wm-scan-btn').addEventListener('click', () => loadWifiManager(true));
+
+  $('wm-test-btn').addEventListener('click', async () => {
+    try {
+      const res = await apiPost('/api/wifi-test', {});
+      await loadWifiManager(false);
+      if (res.subnet_overlap) {
+        showToast(`Subnet conflict: ${res.wan_ip} overlaps 192.168.1.x!`, true);
+      } else if (res.internet_ok) {
+        showToast(`Internet OK via USB Wi-Fi (${res.wan_ip || 'connected'})`);
+      } else {
+        showToast(`No internet connectivity yet (${res.wan_ip || 'no IP'})`, true);
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('wm-save-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearToast();
+    const btn = $('wm-save-btn');
+    btn.disabled = true;
+    try {
+      const res = await apiPost('/api/wifi/save', {
+        wifi_iface: $('wm-iface').value.trim(),
+        ssid: $('wm-ssid').value.trim(),
+        password: $('wm-password').value,
+        open_network: $('wm-open-net').checked,
+        replace_all: $('wm-replace-all').checked,
+      });
+      $('wm-password').value = '';
+      renderWifiManager(res.wifi || {});
+      // Also sync Setup Wizard fields
+      $('wifi-ssid').value = $('wm-ssid').value.trim();
+      show($('wifi-pass-status'));
+      showToast(res.message || 'Saved to Netplan and applied!');
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
     }
   });
 

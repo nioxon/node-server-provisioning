@@ -45,28 +45,44 @@ elif command -v nmcli >/dev/null 2>&1; then
   nmcli connection up "nioxon-lan" 2>/dev/null || true
 fi
 
-# 3. Configure USB Wi-Fi WAN Uplink (Server-only internet, never shared to LAN)
-if [ -n "${WIFI_IFACE:-}" ] && command -v nmcli >/dev/null 2>&1; then
-  echo "📡 Configuring USB Wi-Fi WAN interface ($WIFI_IFACE)..."
+# 3. Configure USB Wi-Fi WAN Uplink in Netplan (Server-only internet, never shared to LAN)
+if [ -n "${WIFI_IFACE:-}" ]; then
+  echo "📡 Configuring USB Wi-Fi WAN interface ($WIFI_IFACE) via Netplan..."
   rfkill unblock wifi 2>/dev/null || true
-  nmcli radio wifi on 2>/dev/null || true
-  nmcli device set "$WIFI_IFACE" managed yes 2>/dev/null || true
+  if command -v nmcli >/dev/null 2>&1; then
+    nmcli radio wifi on 2>/dev/null || true
+    nmcli device set "$WIFI_IFACE" managed yes 2>/dev/null || true
+  fi
 
-  if [ -n "${WIFI_SSID:-}" ]; then
+  if [ -n "${WIFI_SSID:-}" ] && command -v netplan >/dev/null 2>&1; then
     nmcli connection delete "nioxon-wan" 2>/dev/null || true
+    WIFI_NETPLAN_FILE="/etc/netplan/60-nioxon-wifi.yaml"
+    ESC_SSID=$(printf '%s' "$WIFI_SSID" | sed 's/\\/\\\\/g; s/"/\\"/g')
     if [ -n "${WIFI_PASSWORD:-}" ]; then
-      nmcli connection add type wifi ifname "$WIFI_IFACE" con-name "nioxon-wan" \
-        ssid "$WIFI_SSID" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$WIFI_PASSWORD" \
-        connection.autoconnect yes connection.autoconnect-priority 100 \
-        ipv4.method auto ipv4.route-metric 100 ipv4.never-default no 2>/dev/null || true
+      ESC_PASS=$(printf '%s' "$WIFI_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      AP_BLOCK="        \"${ESC_SSID}\":\n          password: \"${ESC_PASS}\""
     else
-      nmcli connection add type wifi ifname "$WIFI_IFACE" con-name "nioxon-wan" \
-        ssid "$WIFI_SSID" \
-        connection.autoconnect yes connection.autoconnect-priority 100 \
-        ipv4.method auto ipv4.route-metric 100 ipv4.never-default no 2>/dev/null || true
+      AP_BLOCK="        \"${ESC_SSID}\": {}"
     fi
-    nmcli connection up "nioxon-wan" 2>/dev/null || \
-      echo "⚠️  Saved Wi-Fi profile 'nioxon-wan' for SSID '$WIFI_SSID' (will auto-connect when in range)"
+
+    mkdir -p /etc/netplan
+    cat > "$WIFI_NETPLAN_FILE" <<EOF
+network:
+  version: 2
+  renderer: NetworkManager
+  wifis:
+    ${WIFI_IFACE}:
+      optional: true
+      dhcp4: true
+      dhcp6: false
+      access-points:
+$(printf '%b\n' "$AP_BLOCK")
+EOF
+    chmod 600 "$WIFI_NETPLAN_FILE"
+    chown root:root "$WIFI_NETPLAN_FILE" 2>/dev/null || true
+    netplan generate 2>/dev/null || true
+    netplan apply 2>/dev/null || \
+      echo "⚠️  Saved Netplan Wi-Fi config '$WIFI_NETPLAN_FILE' for SSID '$WIFI_SSID' (will auto-connect when in range)"
   fi
 fi
 
