@@ -12,6 +12,35 @@ if [ -z "$LAN_IFACE" ] || [ -z "$LAN_IP" ] || [ -z "$LAN_NETMASK" ]; then
   exit 1
 fi
 
+# 0. Prevent Ubuntu installer/cloud-init Netplan files from fighting over LAN_IFACE
+mkdir -p /opt/nioxon/config/netplan-backup
+for f in /etc/netplan/*.yaml /etc/netplan/*.yml; do
+  [ -e "$f" ] || continue
+  base=$(basename "$f")
+  if [ "$base" = "50-nioxon-lan.yaml" ] || [ "$base" = "60-nioxon-wifi.yaml" ]; then
+    continue
+  fi
+  if grep -qE "(${LAN_IFACE}|dhcp4:\s*true|ethernets:)" "$f" 2>/dev/null; then
+    mv "$f" "/opt/nioxon/config/netplan-backup/${base}.bak" 2>/dev/null || true
+  fi
+done
+
+# Choose active Netplan renderer
+NP_RENDERER="networkd"
+if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+  NP_RENDERER="NetworkManager"
+fi
+
+# Keep static IP 192.168.1.2 up on LAN_IFACE even when EAP225 reboots or link drops briefly
+if [ -d /etc/NetworkManager ]; then
+  mkdir -p /etc/NetworkManager/conf.d
+  cat > /etc/NetworkManager/conf.d/99-nioxon-lan-carrier.conf <<EOF
+[device-nioxon-lan]
+match-device=interface-name:${LAN_IFACE}
+ignore-carrier=true
+EOF
+fi
+
 # 1. Use Netplan if present (Ubuntu standard)
 if command -v netplan >/dev/null 2>&1; then
   mkdir -p /etc/netplan
@@ -20,12 +49,13 @@ if command -v netplan >/dev/null 2>&1; then
   cat > "$NETPLAN_FILE" <<EOF
 network:
   version: 2
-  renderer: NetworkManager
+  renderer: ${NP_RENDERER}
   ethernets:
     ${LAN_IFACE}:
       dhcp4: false
       dhcp6: false
       optional: true
+      ignore-carrier: true
       addresses:
         - ${LAN_IP}/${LAN_NETMASK}
 EOF
@@ -43,6 +73,12 @@ elif command -v nmcli >/dev/null 2>&1; then
     ipv4.method manual ipv4.addresses "$LAN_IP/$LAN_NETMASK" \
     ipv4.never-default yes ipv6.method ignore 2>/dev/null || true
   nmcli connection up "nioxon-lan" 2>/dev/null || true
+fi
+
+# Guarantee LAN IP is bound immediately on the interface
+if command -v ip >/dev/null 2>&1 && [ -d "/sys/class/net/$LAN_IFACE" ]; then
+  ip link set dev "$LAN_IFACE" up 2>/dev/null || true
+  ip addr replace "${LAN_IP}/${LAN_NETMASK}" dev "$LAN_IFACE" 2>/dev/null || true
 fi
 
 # 3. Configure USB Wi-Fi WAN Uplink in Netplan (Server-only internet, never shared to LAN)

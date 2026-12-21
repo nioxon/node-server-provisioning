@@ -65,7 +65,7 @@ wait_for_apt_lock
 apt-get update -y -q || true
 wait_for_apt_lock
 apt-get install -y -q --no-install-recommends \
-  git curl ca-certificates rsync unzip zip tar procps lsof net-tools ufw python3
+  git curl ca-certificates rsync unzip zip tar procps lsof net-tools ufw python3 dnsmasq
 
 # 4. Source Files Detection & Deployment to /opt/nioxon
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -161,6 +161,9 @@ EOF
     ufw allow from 172.16.0.0/12 to any port 9090 proto tcp comment 'NIOXON Web UI Private 172.16/12' >/dev/null 2>&1 || true
   fi
 fi
+
+# 8. Bootstrap EAP225 LAN IP (192.168.1.2) + DHCP so mobile/laptop can reach Setup UI immediately
+/usr/local/bin/nioxon ui --service >/dev/null 2>&1 || true
 
 echo -e "\n${BOLD}${GREEN}✔ NIOXON CLI & HLS Packager successfully installed!${NC}"
 echo -e "----------------------------------------------------"
