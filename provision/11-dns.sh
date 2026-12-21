@@ -41,11 +41,11 @@ fi
 mkdir -p /etc/dnsmasq.d
 
 cat > /etc/dnsmasq.d/nioxon.conf <<EOF
-# NIOXON In-Bus Local Captive DNS (EAP225 LAN only)
+# NIOXON In-Bus Local Captive DNS & DHCP (EAP225 LAN only)
+# Note: omit listen-address here so dnsmasq receives 255.255.255.255:67 DHCP broadcasts
 interface=${LAN_IFACE}
 except-interface=lo
 bind-dynamic
-listen-address=${LAN_IP}
 
 no-resolv
 domain-needed
@@ -74,6 +74,7 @@ dhcp-range=${DHCP_RANGE_START},${DHCP_RANGE_END},255.255.255.0,12h
 dhcp-option=option:router,${LAN_IP}
 dhcp-option=option:dns-server,${LAN_IP}
 dhcp-authoritative
+log-dhcp
 EOF
 fi
 
