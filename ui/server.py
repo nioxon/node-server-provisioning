@@ -42,6 +42,7 @@ NIOXON_BIN = BASE_DIR / "bin" / "nioxon"
 OTT_API_DIR = Path("/var/www/nioxplay/api")
 FRONTEND_DIR = Path("/var/www/nioxplay/frontend")
 
+DEFAULT_SETUP_PIN = "NioxPlay@1605@Setup"
 SESSION_TTL_SECONDS = 1800  # 30 minutes
 MAX_BODY_BYTES = 64 * 1024  # 64 KB
 MAX_LOGIN_ATTEMPTS = 5
@@ -1587,7 +1588,24 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
     do_OPTIONS = handle_unsupported_method
     do_TRACE = handle_unsupported_method
 
+    def check_private_client(self) -> bool:
+        if not getattr(self.server, "private_only", False):
+            return True
+        raw_ip = str(self.client_address[0]).strip()
+        if raw_ip.startswith("::ffff:"):
+            raw_ip = raw_ip[7:]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+            if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local:
+                return True
+        except ValueError:
+            pass
+        self.send_json(403, {"error": "Access restricted to local/LAN/private Wi-Fi networks."})
+        return False
+
     def do_GET(self):
+        if not self.check_private_client():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -1692,6 +1710,8 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
         self.send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self):
+        if not self.check_private_client():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -1947,12 +1967,13 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description="NIOXON Edge Setup & Management UI")
-    parser.add_argument("--bind", default="127.0.0.1", help="Bind IP (127.0.0.1 or specific LAN IP, never 0.0.0.0)")
+    parser.add_argument("--bind", default="127.0.0.1", help="Bind IP (127.0.0.1, LAN IP, or 0.0.0.0 with --private-only)")
     parser.add_argument("--port", type=int, default=9090, help="TCP port (default: 9090)")
+    parser.add_argument("--private-only", action="store_true", help="Restrict HTTP access strictly to localhost and private RFC1918 LAN/Wi-Fi IPs")
     args = parser.parse_args()
 
-    if args.bind == "0.0.0.0" or args.bind == "::":
-        print("Error: Refusing to bind to 0.0.0.0/::. Use 127.0.0.1 or the EAP225 LAN IP.", file=sys.stderr)
+    if (args.bind == "0.0.0.0" or args.bind == "::") and not args.private_only:
+        print("Error: Refusing to bind to 0.0.0.0/:: without --private-only.", file=sys.stderr)
         sys.exit(1)
 
     env_pin = os.environ.get("NIOXON_UI_PIN", "").strip()
@@ -1962,10 +1983,11 @@ def main():
             sys.exit(1)
         setup_pin = env_pin
     else:
-        setup_pin = secrets.token_urlsafe(9)
+        setup_pin = DEFAULT_SETUP_PIN
 
     httpd = ThreadingHTTPServer((args.bind, args.port), NioxonUIHandler)
     httpd.setup_pin = setup_pin
+    httpd.private_only = bool(args.private_only)
 
     def shutdown_handler(signum, frame):
         threading.Thread(target=httpd.shutdown, daemon=True).start()
@@ -1976,7 +1998,11 @@ def main():
     actual_port = httpd.server_address[1]
     print("====================================================", flush=True)
     print("  NIOXON Web Setup & Management UI Ready", flush=True)
-    print(f"  URL:       http://{args.bind}:{actual_port}", flush=True)
+    if args.bind == "0.0.0.0":
+        print(f"  Local URL: http://127.0.0.1:{actual_port}", flush=True)
+        print(f"  LAN URL:   http://{parse_runtime_env().get('LAN_IP', '192.168.1.2')}:{actual_port}", flush=True)
+    else:
+        print(f"  URL:       http://{args.bind}:{actual_port}", flush=True)
     if not env_pin:
         print(f"  Setup PIN: {setup_pin}", flush=True)
     else:

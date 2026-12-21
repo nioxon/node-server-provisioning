@@ -62,4 +62,26 @@ supervisorctl reread 2>/dev/null || true
 supervisorctl update 2>/dev/null || true
 supervisorctl restart api-health-monitor 2>/dev/null || supervisorctl start api-health-monitor 2>/dev/null || true
 
-echo "✔ API health monitoring and self-healing watchdog active"
+# Ensure NIOXON Setup & Control UI (port 9090) runs always-on across reboots
+if command -v systemctl >/dev/null 2>&1 && [ -f /opt/nioxon/ui/server.py ]; then
+  cat > /etc/systemd/system/nioxon-ui.service <<'EOF'
+[Unit]
+Description=NIOXON Edge Setup & Management Web UI (Port 9090)
+After=network.target NetworkManager.service
+
+[Service]
+Type=simple
+Environment=NIOXON_BASE_DIR=/opt/nioxon
+ExecStart=/usr/bin/python3 /opt/nioxon/ui/server.py --bind 0.0.0.0 --port 9090 --private-only
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable nioxon-ui.service 2>/dev/null || true
+  systemctl restart nioxon-ui.service 2>/dev/null || true
+fi
+
+echo "✔ API health monitoring, always-on Setup UI (port 9090), and watchdog active"

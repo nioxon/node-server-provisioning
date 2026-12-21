@@ -784,7 +784,7 @@ status() {
   echo "----------------------------------------------------"
 
   printf "%-22s %s\n" "SERVICE" "STATUS"
-  local services=("nginx" "php8.3-fpm" "mysql" "redis-server" "dnsmasq" "supervisor" "ufw" "NetworkManager")
+  local services=("nginx" "php8.3-fpm" "mysql" "redis-server" "dnsmasq" "supervisor" "ufw" "NetworkManager" "nioxon-ui")
   for s in "${services[@]}"; do
     local state
     state=$(systemctl is-active "$s" 2>/dev/null || echo "not-installed")
@@ -823,6 +823,7 @@ restart_stack() {
   systemctl restart php8.3-fpm 2>/dev/null || true
   systemctl restart nginx 2>/dev/null || true
   systemctl restart dnsmasq 2>/dev/null || true
+  systemctl restart nioxon-ui 2>/dev/null || true
   supervisorctl restart all 2>/dev/null || true
   green "✔ All services restarted successfully"
 }
@@ -881,26 +882,77 @@ backup() {
 }
 
 # ---------------- Local Web Setup & Management UI ----------------
+ensure_ui_service() {
+  local port="${1:-9090}"
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 1
+  fi
+  cat > /etc/systemd/system/nioxon-ui.service <<EOF
+[Unit]
+Description=NIOXON Edge Setup & Management Web UI (Port ${port})
+After=network.target NetworkManager.service
+
+[Service]
+Type=simple
+Environment=NIOXON_BASE_DIR=${BASE_DIR}
+ExecStart=/usr/bin/python3 ${BASE_DIR}/ui/server.py --bind 0.0.0.0 --port ${port} --private-only
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable --now nioxon-ui.service 2>/dev/null || true
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow from 192.168.0.0/16 to any port "$port" proto tcp comment 'NIOXON Web UI Private LAN/WiFi' >/dev/null 2>&1 || true
+    ufw allow from 10.0.0.0/8 to any port "$port" proto tcp comment 'NIOXON Web UI Private 10/8' >/dev/null 2>&1 || true
+    ufw allow from 172.16.0.0/12 to any port "$port" proto tcp comment 'NIOXON Web UI Private 172.16/12' >/dev/null 2>&1 || true
+  fi
+}
+
+print_ui_urls() {
+  local port="${1:-9090}"
+  [ -f "$RUNTIME_ENV" ] && source "$RUNTIME_ENV"
+  green "✔ NIOXON Setup & Control UI is running on port $port (private LAN/Wi-Fi/localhost only)"
+  echo "  • On this server:      http://127.0.0.1:${port}"
+  echo "  • Over EAP225 Wi-Fi:   http://${LAN_IP:-192.168.1.2}:${port}  (or http://${SITE_DOMAIN:-nioxplay.lan}:${port})"
+  if command -v ip >/dev/null 2>&1; then
+    while read -r iface_ip; do
+      [ -n "$iface_ip" ] && [ "$iface_ip" != "${LAN_IP:-192.168.1.2}" ] && echo "  • Over Router/Hotspot: http://${iface_ip}:${port}"
+    done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1)
+  fi
+  echo "  • Setup PIN:           NioxPlay@1605@Setup"
+}
+
 start_ui() {
-  local bind_ip="127.0.0.1"
+  local bind_ip="0.0.0.0"
   local port="9090"
+  local foreground=false
+  local install_svc=false
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --lan)
-        [ -f "$RUNTIME_ENV" ] && source "$RUNTIME_ENV"
-        bind_ip="${LAN_IP:-192.168.1.2}"
+        install_svc=true
+        ;;
+      --service)
+        install_svc=true
+        ;;
+      --foreground)
+        foreground=true
         ;;
       --bind)
         shift
         bind_ip="${1:-127.0.0.1}"
+        foreground=true
         ;;
       --port)
         shift
         port="${1:-9090}"
         ;;
       *)
-        yellow "Unknown option '$1'. Usage: nioxon ui [--lan] [--bind IP] [--port PORT]"
+        yellow "Unknown option '$1'. Usage: nioxon ui [--lan] [--service] [--foreground] [--bind IP] [--port PORT]"
         exit 1
         ;;
     esac
@@ -918,58 +970,23 @@ start_ui() {
     exit 1
   fi
 
-  if [ "$bind_ip" != "127.0.0.1" ]; then
-    local lan_if="${LAN_IFACE:-$(detect_lan)}"
-    local netmask="${LAN_NETMASK:-24}"
-    if command -v ip >/dev/null 2>&1; then
-      if ! ip -4 -o addr show 2>/dev/null | grep -qw "$bind_ip"; then
-        local detected_lan_ip=""
-        if [ -n "$lan_if" ]; then
-          detected_lan_ip=$(ip -4 -o addr show dev "$lan_if" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
-        fi
-        if [ -n "$detected_lan_ip" ]; then
-          yellow "ℹ️  Configured LAN_IP ($bind_ip) is not active on $lan_if yet; binding to $detected_lan_ip instead."
-          bind_ip="$detected_lan_ip"
-        elif [ -n "$lan_if" ] && [ -d "/sys/class/net/$lan_if" ] && [ "$(id -u)" -eq 0 ]; then
-          ip link set dev "$lan_if" up 2>/dev/null || true
-          if ip addr replace "${bind_ip}/${netmask}" dev "$lan_if" 2>/dev/null; then
-            green "✔ Assigned ${bind_ip}/${netmask} onto LAN interface $lan_if for Setup UI"
-          fi
-        fi
-
-        # Final check: if still not assigned on any interface, try any active global IPv4 or fail clearly
-        if ! ip -4 -o addr show 2>/dev/null | grep -qw "$bind_ip"; then
-          local any_ip
-          any_ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
-          if [ -n "$any_ip" ]; then
-            yellow "ℹ️  LAN IP $bind_ip not assigned; binding to active interface IP $any_ip instead."
-            bind_ip="$any_ip"
-          else
-            red "❌ No IPv4 address available on $lan_if for $bind_ip."
-            echo "   Run: sudo ip addr add ${bind_ip}/${netmask} dev ${lan_if:-eth0} && sudo ip link set ${lan_if:-eth0} up"
-            echo "   Or pass an active IP directly: sudo nioxon ui --bind <ACTIVE_SERVER_IP>"
-            exit 1
-          fi
-        fi
-      fi
-    fi
-
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-      if [ -n "$lan_if" ]; then
-        ufw allow in on "$lan_if" to any port "$port" proto tcp comment 'NIOXON Web UI LAN' >/dev/null 2>&1 || true
-      else
-        ufw allow from 192.168.1.0/24 to any port "$port" proto tcp comment 'NIOXON Web UI LAN' >/dev/null 2>&1 || true
-      fi
-      green "✔ UFW opened port $port/tcp on LAN ($lan_if)"
-    fi
-
-    yellow "ℹ️  Binding Web UI to LAN IP $bind_ip (never exposed on 0.0.0.0 / WAN)."
-    yellow "   Open in laptop browser: http://$bind_ip:$port"
-  else
-    yellow "ℹ️  Tip: Use 'sudo nioxon ui --lan' to open from a laptop on the EAP225 LAN, or SSH tunnel port $port."
+  # Default / --service / --lan: ensure always-on systemd service is running so port 9090 works without keeping terminal open
+  if [ "$foreground" = "false" ] && command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+    ensure_ui_service "$port"
+    print_ui_urls "$port"
+    return 0
   fi
 
-  NIOXON_BASE_DIR="$BASE_DIR" exec python3 "$ui_script" --bind "$bind_ip" --port "$port"
+  if [ "$foreground" = "false" ] && systemctl is-active --quiet nioxon-ui.service 2>/dev/null; then
+    print_ui_urls "$port"
+    return 0
+  fi
+
+  if [ "$bind_ip" = "0.0.0.0" ]; then
+    NIOXON_BASE_DIR="$BASE_DIR" exec python3 "$ui_script" --bind 0.0.0.0 --port "$port" --private-only
+  else
+    NIOXON_BASE_DIR="$BASE_DIR" exec python3 "$ui_script" --bind "$bind_ip" --port "$port"
+  fi
 }
 
 link_bus() {

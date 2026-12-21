@@ -66,7 +66,12 @@ ufw allow "$SSH_PORT"/tcp comment 'SSH'
 ufw allow 80/tcp comment 'HTTP'
 ufw allow 443/tcp comment 'HTTPS'
 
-# Restrict DNS (53), DHCP (67/68), and Setup UI (9090) to the local in-bus LAN interface only
+# Allow Setup & Control UI (9090) on local LAN and private RFC1918 Wi-Fi networks only (never public WAN)
+ufw allow from 192.168.0.0/16 to any port 9090 proto tcp comment 'NIOXON Web UI Private LAN/WiFi' 2>/dev/null || true
+ufw allow from 10.0.0.0/8 to any port 9090 proto tcp comment 'NIOXON Web UI Private 10/8' 2>/dev/null || true
+ufw allow from 172.16.0.0/12 to any port 9090 proto tcp comment 'NIOXON Web UI Private 172.16/12' 2>/dev/null || true
+
+# Restrict DNS (53), DHCP (67/68), and Setup UI (9090) to the local in-bus LAN interface
 if [ -n "$LAN_IFACE" ]; then
   ufw allow in on "$LAN_IFACE" to any port 53 proto udp comment 'Captive DNS UDP'
   ufw allow in on "$LAN_IFACE" to any port 53 proto tcp comment 'Captive DNS TCP'

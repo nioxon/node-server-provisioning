@@ -136,6 +136,32 @@ EOF
   chmod 755 /usr/local/bin/niox-hls-packager
 fi
 
+# 7. Always-On Web Setup & Control UI Service (Port 9090, Private LAN/Wi-Fi/Localhost only)
+if command -v systemctl >/dev/null 2>&1 && [ -f "$TARGET_DIR/ui/server.py" ] && command -v python3 >/dev/null 2>&1; then
+  cat > /etc/systemd/system/nioxon-ui.service <<EOF
+[Unit]
+Description=NIOXON Edge Setup & Management Web UI (Port 9090)
+After=network.target NetworkManager.service
+
+[Service]
+Type=simple
+Environment=NIOXON_BASE_DIR=${TARGET_DIR}
+ExecStart=/usr/bin/python3 ${TARGET_DIR}/ui/server.py --bind 0.0.0.0 --port 9090 --private-only
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable --now nioxon-ui.service 2>/dev/null || true
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow from 192.168.0.0/16 to any port 9090 proto tcp comment 'NIOXON Web UI Private LAN/WiFi' >/dev/null 2>&1 || true
+    ufw allow from 10.0.0.0/8 to any port 9090 proto tcp comment 'NIOXON Web UI Private 10/8' >/dev/null 2>&1 || true
+    ufw allow from 172.16.0.0/12 to any port 9090 proto tcp comment 'NIOXON Web UI Private 172.16/12' >/dev/null 2>&1 || true
+  fi
+fi
+
 echo -e "\n${BOLD}${GREEN}✔ NIOXON CLI & HLS Packager successfully installed!${NC}"
 echo -e "----------------------------------------------------"
 echo -e "Available commands:"
