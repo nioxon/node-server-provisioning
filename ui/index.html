@@ -201,18 +201,26 @@
 
       <!-- Tab 3: Status & Tools -->
       <section id="tab-dashboard" class="tab-panel hidden">
-        <div class="grid-3">
+        <div class="grid-4">
+          <div class="card stat-card">
+            <span class="muted small">CPU Used</span>
+            <strong id="stat-cpu">--</strong>
+            <span id="stat-cpu-sub" class="muted small">--</span>
+          </div>
+          <div class="card stat-card">
+            <span class="muted small">Memory Status</span>
+            <strong id="stat-mem">--</strong>
+            <span id="stat-mem-sub" class="muted small">--</span>
+          </div>
+          <div class="card stat-card">
+            <span class="muted small">Root Disk (/)</span>
+            <strong id="stat-disk">--</strong>
+            <span id="stat-disk-sub" class="muted small">--</span>
+          </div>
           <div class="card stat-card">
             <span class="muted small">Passenger Isolation</span>
             <strong id="stat-isolation">--</strong>
-          </div>
-          <div class="card stat-card">
-            <span class="muted small">Root Disk Free</span>
-            <strong id="stat-disk">--</strong>
-          </div>
-          <div class="card stat-card">
-            <span class="muted small">Memory Usage</span>
-            <strong id="stat-mem">--</strong>
+            <span id="stat-isolation-sub" class="muted small">EAP225 LAN offline-only</span>
           </div>
         </div>
 
@@ -227,6 +235,46 @@
             </div>
           </div>
           <div id="services-grid" class="services-grid"></div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <div>
+              <h2>Cloud Catalog &amp; Media Sync (ott:sync-cloud)</h2>
+              <p class="muted small">Pull latest movies, shows, posters, and ads from cloud over USB Wi-Fi. Safe to re-run — skips already cached media files.</p>
+            </div>
+            <span id="sync-status-pill" class="pill pill-neutral">Idle</span>
+          </div>
+
+          <div class="grid-3 mt-sm">
+            <div class="stat-box">
+              <span class="muted small">Local Offline Media</span>
+              <strong id="sync-media-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Catalog Items</span>
+              <strong id="sync-catalog-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Current Sync Activity</span>
+              <strong id="sync-current-item" class="small">Idle</strong>
+            </div>
+          </div>
+
+          <div class="row-actions mt-sm">
+            <button id="sync-images-btn" type="button" class="btn btn-primary btn-sm sync-btn" data-mode="images">Sync Posters &amp; Catalog Only</button>
+            <button id="sync-full-btn" type="button" class="btn btn-secondary btn-sm sync-btn" data-mode="full">Sync Full Media &amp; Videos</button>
+            <button id="sync-ads-btn" type="button" class="btn btn-ghost btn-sm sync-btn" data-mode="ads">Sync Ads (niox:sync)</button>
+          </div>
+
+          <div class="progress-track">
+            <div id="sync-progress-fill" class="progress-fill"></div>
+          </div>
+          <div class="row-actions" style="justify-content: space-between;">
+            <span id="sync-pct-label" class="small muted">0%</span>
+            <span id="sync-summary-label" class="small muted">--</span>
+          </div>
+          <pre id="sync-log-viewer" class="log-box mt-sm" style="max-height: 220px;">No cloud sync logs yet.</pre>
         </div>
       </section>
 

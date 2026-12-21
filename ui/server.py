@@ -89,6 +89,7 @@ PROJECT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 SOURCE_URL_RE = re.compile(r"^(https?://|/|~)[a-zA-Z0-9._/~:-]{1,250}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\r")
 RSYNC_PROG_RE = re.compile(r"(\d[\d,]*)\s+(\d{1,3})%\s+(\S+/s)")
+SYNC_ITEM_RE = re.compile(r"^\[(\d+)/(\d+)\s+(\d{1,3})%\]\s*(.+)$")
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -120,6 +121,17 @@ clone_state = {
     "finished_at": None,
     "exit_code": None,
     "error": "",
+    "log": "",
+}
+sync_state = {
+    "running": False,
+    "mode": "",
+    "percent": 0,
+    "current_item": "Idle",
+    "summary": "",
+    "started_at": None,
+    "finished_at": None,
+    "exit_code": None,
     "log": "",
 }
 
@@ -329,6 +341,7 @@ def get_service_statuses():
         "supervisor",
         "ufw",
         "NetworkManager",
+        "nioxon-ui",
     ]
     result = []
     for svc in services:
@@ -338,25 +351,124 @@ def get_service_statuses():
     return result
 
 
+_prev_cpu_sample = None
+
+
+def _read_proc_cpu():
+    stat_file = Path("/proc/stat")
+    if not stat_file.is_file():
+        return None
+    try:
+        first_line = stat_file.read_text(encoding="utf-8").splitlines()[0]
+        parts = [int(x) for x in first_line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+        return idle, total
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def get_system_metrics():
-    metrics = {"disk_free": "N/A", "disk_used_pct": "N/A", "mem_summary": "N/A"}
+    global _prev_cpu_sample
+    metrics = {
+        "disk_free": "N/A",
+        "disk_used": "N/A",
+        "disk_total": "N/A",
+        "disk_used_pct": "N/A",
+        "mem_summary": "N/A",
+        "mem_used_mb": 0,
+        "mem_total_mb": 0,
+        "mem_avail_mb": 0,
+        "mem_used_pct": 0.0,
+        "cpu_used_pct": None,
+        "cpu_cores": os.cpu_count() or 1,
+        "load_avg": "",
+        "cpu_temp_c": None,
+    }
     rc, out, _ = run_cmd(["df", "-h", "/"], timeout=3)
     if rc == 0:
         lines = out.splitlines()
         if len(lines) >= 2:
             cols = lines[1].split()
             if len(cols) >= 5:
+                metrics["disk_total"] = cols[1]
+                metrics["disk_used"] = cols[2]
                 metrics["disk_free"] = cols[3]
                 metrics["disk_used_pct"] = cols[4]
 
-    rc, out, _ = run_cmd(["free", "-m"], timeout=3)
-    if rc == 0:
-        for line in out.splitlines():
-            if line.startswith("Mem:"):
-                cols = line.split()
-                if len(cols) >= 3:
-                    metrics["mem_summary"] = f"{cols[2]} MB / {cols[1]} MB"
-                break
+    # Exact memory stats (prefer /proc/meminfo for accurate MemAvailable on Linux, fallback to free -m)
+    meminfo_path = Path("/proc/meminfo")
+    if meminfo_path.is_file():
+        try:
+            kv = {}
+            for line in meminfo_path.read_text(encoding="utf-8").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    num = v.strip().split()[0]
+                    if num.isdigit():
+                        kv[k.strip()] = int(num)
+            total_kb = kv.get("MemTotal", 0)
+            avail_kb = kv.get("MemAvailable", kv.get("MemFree", 0))
+            if total_kb > 0:
+                used_kb = max(0, total_kb - avail_kb)
+                total_mb = round(total_kb / 1024)
+                used_mb = round(used_kb / 1024)
+                avail_mb = round(avail_kb / 1024)
+                pct = round((used_kb / total_kb) * 100.0, 1)
+                metrics["mem_total_mb"] = total_mb
+                metrics["mem_used_mb"] = used_mb
+                metrics["mem_avail_mb"] = avail_mb
+                metrics["mem_used_pct"] = pct
+                metrics["mem_summary"] = f"{used_mb} MB / {total_mb} MB ({pct}%)"
+        except OSError:
+            pass
+
+    if metrics["mem_summary"] == "N/A":
+        rc, out, _ = run_cmd(["free", "-m"], timeout=3)
+        if rc == 0:
+            for line in out.splitlines():
+                if line.startswith("Mem:"):
+                    cols = line.split()
+                    if len(cols) >= 3 and cols[1].isdigit() and cols[2].isdigit():
+                        total_mb = int(cols[1])
+                        used_mb = int(cols[2])
+                        avail_mb = int(cols[6]) if len(cols) >= 7 and cols[6].isdigit() else max(0, total_mb - used_mb)
+                        pct = round((used_mb / max(1, total_mb)) * 100.0, 1)
+                        metrics["mem_total_mb"] = total_mb
+                        metrics["mem_used_mb"] = used_mb
+                        metrics["mem_avail_mb"] = avail_mb
+                        metrics["mem_used_pct"] = pct
+                        metrics["mem_summary"] = f"{used_mb} MB / {total_mb} MB ({pct}%)"
+                    break
+
+    # CPU percentage from /proc/stat delta
+    sample_now = _read_proc_cpu()
+    if sample_now is not None:
+        if _prev_cpu_sample is None:
+            time.sleep(0.15)
+            _prev_cpu_sample = sample_now
+            sample_now = _read_proc_cpu() or sample_now
+        idle_d = sample_now[0] - _prev_cpu_sample[0]
+        total_d = sample_now[1] - _prev_cpu_sample[1]
+        _prev_cpu_sample = sample_now
+        if total_d > 0:
+            metrics["cpu_used_pct"] = round(((total_d - idle_d) / total_d) * 100.0, 1)
+
+    try:
+        l1, l5, l15 = os.getloadavg()
+        metrics["load_avg"] = f"{l1:.2f}, {l5:.2f}, {l15:.2f}"
+    except (OSError, AttributeError):
+        pass
+
+    temp_path = Path("/sys/class/thermal/thermal_zone0/temp")
+    if temp_path.is_file():
+        try:
+            raw_temp = temp_path.read_text(encoding="utf-8").strip()
+            if raw_temp.isdigit():
+                metrics["cpu_temp_c"] = round(int(raw_temp) / 1000.0, 1)
+        except OSError:
+            pass
+
     return metrics
 
 
@@ -1312,6 +1424,91 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
     return True, f"LAN clone started for {target_ip}"
 
 
+# ---------------- Cloud Media & Catalog Sync Helpers ----------------
+def start_cloud_sync_job(mode: str) -> tuple:
+    if not (OTT_API_DIR / "artisan").is_file():
+        return False, f"OTT API not installed yet at {OTT_API_DIR}."
+
+    artisan = str(OTT_API_DIR / "artisan")
+    if mode == "images":
+        artisan_args = ["ott:sync-cloud", "--images-only"]
+        label = "Posters & Catalog Sync (--images-only)"
+    elif mode == "full":
+        artisan_args = ["ott:sync-cloud"]
+        label = "Full Cloud Media & Video Sync (ott:sync-cloud)"
+    elif mode == "ads":
+        artisan_args = ["niox:sync"]
+        label = "Ads & Device Sync (niox:sync)"
+    else:
+        return False, "Unsupported sync mode."
+
+    with state_lock:
+        if sync_state["running"]:
+            return False, "A cloud sync job is already running."
+        if job_state["running"] or clone_state["running"]:
+            return False, "Another provisioning or clone task is running."
+        sync_state.update({
+            "running": True,
+            "mode": label,
+            "percent": 0,
+            "current_item": "Starting...",
+            "summary": "",
+            "started_at": time.time(),
+            "finished_at": None,
+            "exit_code": None,
+            "log": f"▶ Starting {label}...",
+        })
+
+    def worker():
+        rc = 1
+        try:
+            # Prefer www-data so downloaded media keeps web-writable permissions
+            check_user = subprocess.run(["id", "www-data"], capture_output=True)
+            if check_user.returncode == 0 and os.geteuid() == 0:
+                cmd = ["sudo", "-u", "www-data", "php", artisan] + artisan_args
+            else:
+                cmd = ["php", artisan] + artisan_args
+
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            while True:
+                line = proc.stdout.readline() if proc.stdout else ""
+                if line == "" and proc.poll() is not None:
+                    break
+                if not line:
+                    continue
+                cleaned = clean_ansi(line).strip()
+                if not cleaned:
+                    continue
+                m = SYNC_ITEM_RE.match(cleaned)
+                with state_lock:
+                    if m:
+                        sync_state["percent"] = min(100, int(m.group(3)))
+                        sync_state["current_item"] = cleaned
+                    elif cleaned.startswith("Sync Summary"):
+                        sync_state["summary"] = cleaned
+                        sync_state["percent"] = 100
+                    elif cleaned.startswith("Found ") or cleaned.startswith("Updating table:"):
+                        sync_state["current_item"] = cleaned
+                    buf = sync_state["log"]
+                    sync_state["log"] = (buf + "\n" + cleaned)[-16000:]
+            rc = proc.wait()
+        except Exception as exc:
+            with state_lock:
+                sync_state["log"] = (sync_state["log"] + f"\n❌ Error: {exc}")[-16000:]
+        finally:
+            with state_lock:
+                sync_state["running"] = False
+                sync_state["finished_at"] = time.time()
+                sync_state["exit_code"] = rc
+                if rc == 0:
+                    sync_state["percent"] = 100
+                    if not sync_state["summary"]:
+                        sync_state["current_item"] = "Completed"
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True, f"Started {label}"
+
+
 # ---------------- Netplan Wi-Fi Manager Helpers ----------------
 def yaml_dq(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
@@ -1707,6 +1904,12 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             self.send_json(200, get_wifi_status_payload(scan=scan, requested_iface=iface))
             return
 
+        if path == "/api/sync/status":
+            with state_lock:
+                sstate = dict(sync_state)
+            self.send_json(200, {"sync": sstate, "master": get_master_info()})
+            return
+
         self.send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self):
@@ -1941,6 +2144,20 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
 
             status_payload = get_wifi_status_payload(scan=False, requested_iface=iface)
             self.send_json(200, {"ok": True, "message": msg, "wifi": status_payload})
+            return
+
+        if path == "/api/sync/start":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            mode = str(payload.get("mode", "images")).strip().lower()
+            ok, msg = start_cloud_sync_job(mode)
+            if not ok:
+                code = 409 if "already running" in msg or "Another" in msg else 400
+                self.send_json(code, {"error": msg})
+                return
+            self.send_json(202, {"ok": True, "message": msg})
             return
 
         if path == "/api/wifi-test":

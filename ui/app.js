@@ -71,10 +71,12 @@
     loadClonePeers();
     refreshCloneStatus();
     loadWifiManager(false);
+    refreshSyncStatus();
     if (!pollTimer) {
       pollTimer = setInterval(() => {
         refreshStatus();
         refreshCloneStatus();
+        refreshSyncStatus();
       }, 2500);
     }
   }
@@ -259,10 +261,27 @@
       renderServices(data.services || []);
 
       const metrics = data.metrics || {};
-      $('stat-disk').textContent = `${metrics.disk_free || 'N/A'} (${metrics.disk_used_pct || 'N/A'} used)`;
+      const cpuPct = metrics.cpu_used_pct;
+      $('stat-cpu').textContent = (cpuPct !== null && cpuPct !== undefined)
+        ? `${cpuPct}%`
+        : (metrics.load_avg ? `Load ${metrics.load_avg.split(',')[0]}` : 'N/A');
+      const tempTxt = (metrics.cpu_temp_c !== null && metrics.cpu_temp_c !== undefined) ? ` • ${metrics.cpu_temp_c}°C` : '';
+      $('stat-cpu-sub').textContent = `${metrics.cpu_cores || 1} cores • Load ${metrics.load_avg || '--'}${tempTxt}`;
+
       $('stat-mem').textContent = metrics.mem_summary || 'N/A';
+      $('stat-mem-sub').textContent = metrics.mem_total_mb
+        ? `${metrics.mem_avail_mb} MB available`
+        : 'RAM telemetry';
+
+      $('stat-disk').textContent = metrics.disk_total && metrics.disk_total !== 'N/A'
+        ? `${metrics.disk_free} free / ${metrics.disk_total}`
+        : `${metrics.disk_free || 'N/A'}`;
+      $('stat-disk-sub').textContent = metrics.disk_used && metrics.disk_used !== 'N/A'
+        ? `${metrics.disk_used} used (${metrics.disk_used_pct || 'N/A'})`
+        : `${metrics.disk_used_pct || '--'} used`;
+
       $('stat-isolation').textContent = data.ip_forward === '0'
-        ? 'Isolated (Server-Only WAN)'
+        ? 'Isolated (Server-Only)'
         : `ip_forward=${data.ip_forward}`;
 
       const job = data.job || {};
@@ -830,6 +849,62 @@
     } finally {
       btn.disabled = false;
     }
+  });
+
+  // ---------------- Cloud Media & Catalog Sync ----------------
+  async function refreshSyncStatus() {
+    if (!csrfToken) return;
+    try {
+      const data = await apiGet('/api/sync/status');
+      const s = data.sync || {};
+      const m = data.master || {};
+
+      $('sync-media-val').textContent = m.media_human || '0 B';
+      const c = m.catalog_counts || {};
+      $('sync-catalog-val').textContent =
+        `M:${c.movies ?? 0} • S:${c.series ?? 0} • E:${c.episodes ?? 0} • Sl:${c.sliders ?? 0}`;
+
+      const pct = Number(s.percent || 0);
+      $('sync-progress-fill').style.width = `${pct}%`;
+      $('sync-pct-label').textContent = `${pct}%`;
+      $('sync-current-item').textContent = s.current_item || 'Idle';
+      $('sync-summary-label').textContent = s.summary || (s.mode || '--');
+      $('sync-log-viewer').textContent = s.log || 'No cloud sync logs yet.';
+
+      document.querySelectorAll('.sync-btn').forEach((btn) => {
+        btn.disabled = Boolean(s.running);
+      });
+
+      const pill = $('sync-status-pill');
+      if (s.running) {
+        pill.className = 'pill pill-running';
+        pill.textContent = `Syncing ${pct}%`;
+      } else if (s.exit_code === 0) {
+        pill.className = 'pill pill-ok';
+        pill.textContent = 'Completed';
+      } else if (s.exit_code !== null && s.exit_code !== undefined) {
+        pill.className = 'pill pill-fail';
+        pill.textContent = `Failed (${s.exit_code})`;
+      } else {
+        pill.className = 'pill pill-neutral';
+        pill.textContent = 'Idle';
+      }
+    } catch {
+      // Handled by apiGet
+    }
+  }
+
+  document.querySelectorAll('.sync-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      clearToast();
+      try {
+        const res = await apiPost('/api/sync/start', { mode: btn.dataset.mode });
+        showToast(res.message || 'Cloud sync started.');
+        await refreshSyncStatus();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
   });
 
   // Initial session check

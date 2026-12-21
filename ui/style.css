@@ -405,8 +405,14 @@ code {
   margin-top: 16px;
 }
 
+.grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
 @media (max-width: 780px) {
-  .grid-2, .grid-3, .row-2 {
+  .grid-2, .grid-3, .grid-4, .row-2 {
     grid-template-columns: 1fr;
   }
   .span-2 {
