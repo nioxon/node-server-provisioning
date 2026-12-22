@@ -1511,7 +1511,14 @@ def start_cloud_sync_job(mode: str) -> tuple:
             else:
                 cmd = ["php", artisan] + artisan_args
 
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
             with state_lock:
                 sync_state["pid"] = proc.pid
 
@@ -1592,7 +1599,10 @@ def stop_cloud_sync_job() -> tuple:
             return False, "No cloud sync job is currently running."
         pid = int(sync_state["pid"])
     try:
-        os.kill(pid, signal.SIGTERM)
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            os.kill(pid, signal.SIGTERM)
         with state_lock:
             sync_state["log"] = (sync_state["log"] + "\n⏹ Sync stopped by operator.")[-16000:]
         return True, "Stopping cloud sync job..."
@@ -2644,6 +2654,28 @@ def main():
     else:
         print("  Setup PIN: (loaded from NIOXON_UI_PIN)", flush=True)
     print("====================================================", flush=True)
+
+    script_path = Path(__file__).resolve()
+    try:
+        initial_mtime = script_path.stat().st_mtime
+    except OSError:
+        initial_mtime = 0.0
+
+    def watch_code_updates():
+        while True:
+            time.sleep(2.5)
+            try:
+                cur_mtime = script_path.stat().st_mtime
+            except OSError:
+                continue
+            if initial_mtime and cur_mtime != initial_mtime:
+                with state_lock:
+                    busy = job_state["running"] or clone_state["running"] or sync_state["running"]
+                if not busy:
+                    httpd.shutdown()
+                    break
+
+    threading.Thread(target=watch_code_updates, daemon=True).start()
 
     try:
         httpd.serve_forever()

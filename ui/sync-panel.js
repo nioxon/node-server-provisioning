@@ -193,7 +193,13 @@
           ctx.showToast(res.message || 'Stopping sync...');
           await refresh();
         } catch (err) {
-          ctx.showToast(err.message, true);
+          const msg = String(err.message || '');
+          ctx.showToast(
+            msg.includes('Endpoint not found')
+              ? 'Stop Sync needs UI service restart: run sudo systemctl restart nioxon-ui'
+              : msg,
+            true
+          );
         }
       });
     }
