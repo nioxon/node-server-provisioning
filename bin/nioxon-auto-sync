@@ -273,6 +273,7 @@ def run_watchdog(cfg: dict) -> int:
     just_reconnected = not was_online
     if just_reconnected:
         append_log(f"🌐 Internet detected ({endpoint}) — checking pending Ads & OTT catch-up sync...")
+        run_artisan(["ott:library", "retry-failed"], timeout_sec=30)
     save_json(AUTO_SYNC_STATE, state)
 
     ads_gap = now_ep - int(state.get("last_ads_sync_epoch") or 0)

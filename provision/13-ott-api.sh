@@ -365,10 +365,24 @@ numprocs=2
 redirect_stderr=true
 stdout_logfile=/var/log/ott-api-worker.log
 stopwaitsecs=3600
+
+[program:ott-media-worker]
+process_name=%(program_name)s_%(process_num)02d
+command=php ${API_DIR}/artisan queue:work redis-media --queue=media-sync --sleep=3 --tries=5 --timeout=3600 --max-time=3600 --memory=256
+autostart=true
+autorestart=true
+stopasgroup=true
+killasgroup=true
+user=www-data
+numprocs=2
+redirect_stderr=true
+stdout_logfile=/var/log/ott-media-worker.log
+stopwaitsecs=3600
 EOF
 
 supervisorctl reread 2>/dev/null || true
 supervisorctl update 2>/dev/null || true
 supervisorctl start ott-api-worker:* 2>/dev/null || true
+supervisorctl start ott-media-worker:* 2>/dev/null || true
 
 echo "✔ NioxPlay OTT API setup completed successfully"

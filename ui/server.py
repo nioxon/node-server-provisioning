@@ -1642,6 +1642,31 @@ def delete_library_item_local(media_type: str, item_id: int) -> tuple:
     return _run_artisan_json(["ott:library", "delete-local", f"--type={media_type}", f"--id={item_id}"], timeout_sec=20)
 
 
+def get_media_queue_status() -> dict:
+    ok, data = _run_artisan_json(["ott:library", "queue-status"], timeout_sec=10)
+    if ok and isinstance(data, dict):
+        return data
+    return {
+        "ok": False,
+        "table_ready": False,
+        "worker_active": False,
+        "counts": {"pending": 0, "downloading": 0, "completed": 0, "failed": 0, "missing_404": 0, "paused": 0},
+        "total_speed_human": "0 B/s",
+        "bytes_downloaded_human": "0 B",
+        "bytes_total_human": "0 B",
+        "active_jobs": [],
+        "recent_jobs": [],
+    }
+
+
+def retry_media_queue() -> tuple:
+    return _run_artisan_json(["ott:library", "retry-failed"], timeout_sec=25)
+
+
+def pause_media_queue() -> tuple:
+    return _run_artisan_json(["ott:library", "pause-queue"], timeout_sec=15)
+
+
 def stop_cloud_sync_job() -> tuple:
     with state_lock:
         if not sync_state["running"] or not sync_state.get("pid"):
@@ -2241,7 +2266,19 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
         if path == "/api/sync/status":
             with state_lock:
                 sstate = dict(sync_state)
-            self.send_json(200, {"sync": sstate, "master": get_master_info(), "autosync": get_auto_sync_payload()})
+            self.send_json(
+                200,
+                {
+                    "sync": sstate,
+                    "master": get_master_info(),
+                    "autosync": get_auto_sync_payload(),
+                    "queue": get_media_queue_status(),
+                },
+            )
+            return
+
+        if path == "/api/sync/queue":
+            self.send_json(200, get_media_queue_status())
             return
 
         if path == "/api/sync/autosync":
@@ -2391,11 +2428,22 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sync/stop":
+            pause_media_queue()
             ok, msg = stop_cloud_sync_job()
             if not ok:
-                self.send_json(409, {"error": msg})
+                self.send_json(200, {"ok": True, "message": "Background media download queue paused (.part files kept for resume)."})
                 return
             self.send_json(200, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/sync/retry-failed":
+            ok, data = retry_media_queue()
+            self.send_json(200 if ok else 400, data)
+            return
+
+        if path == "/api/sync/pause":
+            ok, data = pause_media_queue()
+            self.send_json(200 if ok else 400, data)
             return
 
         if path == "/api/library/fetch":
@@ -2487,11 +2535,22 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sync/stop":
+            pause_media_queue()
             ok, msg = stop_cloud_sync_job()
             if not ok:
-                self.send_json(409, {"error": msg})
+                self.send_json(200, {"ok": True, "message": "Background media download queue paused (.part files kept for resume)."})
                 return
             self.send_json(200, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/sync/retry-failed":
+            ok, data = retry_media_queue()
+            self.send_json(200 if ok else 400, data)
+            return
+
+        if path == "/api/sync/pause":
+            ok, data = pause_media_queue()
+            self.send_json(200 if ok else 400, data)
             return
 
         if path == "/api/library/fetch":
@@ -2641,11 +2700,22 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sync/stop":
+            pause_media_queue()
             ok, msg = stop_cloud_sync_job()
             if not ok:
-                self.send_json(409, {"error": msg})
+                self.send_json(200, {"ok": True, "message": "Background media download queue paused (.part files kept for resume)."})
                 return
             self.send_json(200, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/sync/retry-failed":
+            ok, data = retry_media_queue()
+            self.send_json(200 if ok else 400, data)
+            return
+
+        if path == "/api/sync/pause":
+            ok, data = pause_media_queue()
+            self.send_json(200 if ok else 400, data)
             return
 
         if path == "/api/library/fetch":

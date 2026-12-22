@@ -368,6 +368,59 @@
           <pre id="sync-log-viewer" class="log-box mt-sm hidden" style="max-height: 210px;">No cloud sync logs yet.</pre>
         </div>
 
+        <!-- Background Laravel Queue & Resumable Worker Monitor -->
+        <div class="card mt-md">
+          <div class="card-header">
+            <div>
+              <h2>Queue Workers &amp; Resumable Transfers (<code>media-sync</code>)</h2>
+              <p class="muted small">Low-speed tolerant HTTP Range <code>.part</code> downloads managed by Supervisor workers with automatic retry backoff.</p>
+            </div>
+            <div class="row-actions">
+              <span id="queue-worker-pill" class="pill pill-neutral">Checking Workers...</span>
+              <button id="sync-retry-failed-btn" type="button" class="btn btn-secondary btn-sm">Retry Failed / Resume</button>
+              <button id="sync-pause-queue-btn" type="button" class="btn btn-ghost btn-sm">Pause Queue</button>
+            </div>
+          </div>
+
+          <div class="grid-4 mt-sm">
+            <div class="stat-box">
+              <span class="muted small">Queued / Downloading</span>
+              <strong id="q-active-count">0</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Completed</span>
+              <strong id="q-done-count">0</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Failed / Paused</span>
+              <strong id="q-fail-count">0</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Missing (404 Origin)</span>
+              <strong id="q-404-count">0</strong>
+            </div>
+          </div>
+
+          <div id="q-active-list" class="stack-sm mt-sm"></div>
+
+          <div class="table-wrap mt-sm">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>File / Title</th>
+                  <th>Category</th>
+                  <th>Status</th>
+                  <th>Progress</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="q-recent-body">
+                <tr><td colspan="5" class="muted small">No media queue tasks yet. Start a sync above to dispatch jobs.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         <!-- Auto-Sync Schedule & Telemetry Cards -->
         <div class="grid-2 mt-md">
           <form id="autosync-form" class="card stack-sm">
