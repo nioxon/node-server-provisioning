@@ -66,10 +66,13 @@ ufw allow "$SSH_PORT"/tcp comment 'SSH'
 ufw allow 80/tcp comment 'HTTP'
 ufw allow 443/tcp comment 'HTTPS'
 
-# Allow Setup & Control UI (9090) on local LAN and private RFC1918 Wi-Fi networks only (never public WAN)
+# Allow Setup & Control UI (9090 HTTP & 9443 HTTPS) on local LAN and private RFC1918 Wi-Fi networks only (never public WAN)
 ufw allow from 192.168.0.0/16 to any port 9090 proto tcp comment 'NIOXON Web UI Private LAN/WiFi' 2>/dev/null || true
 ufw allow from 10.0.0.0/8 to any port 9090 proto tcp comment 'NIOXON Web UI Private 10/8' 2>/dev/null || true
 ufw allow from 172.16.0.0/12 to any port 9090 proto tcp comment 'NIOXON Web UI Private 172.16/12' 2>/dev/null || true
+ufw allow from 192.168.0.0/16 to any port 9443 proto tcp comment 'NIOXON Web UI HTTPS LAN/WiFi' 2>/dev/null || true
+ufw allow from 10.0.0.0/8 to any port 9443 proto tcp comment 'NIOXON Web UI HTTPS 10/8' 2>/dev/null || true
+ufw allow from 172.16.0.0/12 to any port 9443 proto tcp comment 'NIOXON Web UI HTTPS 172.16/12' 2>/dev/null || true
 
 # Allow DHCP Discover broadcasts (0.0.0.0:68 -> 255.255.255.255:67) when DHCP is enabled
 if [ "${ENABLE_DHCP:-true}" != "false" ]; then

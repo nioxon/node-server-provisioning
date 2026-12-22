@@ -1,21 +1,19 @@
-const CACHE_NAME = 'nioxon-edge-ui-v1';
-const APP_SHELL = [
+const CACHE_NAME = 'nioxon-edge-ui-v2';
+const CORE_SHELL = [
   '/',
-  '/index.html',
   '/style.css',
   '/app.js',
   '/sync-panel.js',
   '/manifest.webmanifest',
   '/assets/pwa-icon-192.png',
-  '/assets/pwa-icon-512.png',
-  '/assets/apple-touch-icon.png',
-  '/assets/logo-full.png',
-  '/assets/logo-icon.png'
+  '/assets/pwa-icon-512.png'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.allSettled(CORE_SHELL.map((url) => cache.add(url)))
+    )
   );
   self.skipWaiting();
 });
@@ -33,8 +31,9 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  // Always hit live server for dynamic API endpoints
-  if (url.pathname.startsWith('/api/')) return;
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
+    return;
+  }
 
   event.respondWith(
     fetch(req)
@@ -45,6 +44,14 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(async () => {
+        const cached = await caches.match(req);
+        if (cached) return cached;
+        if (req.mode === 'navigate') {
+          const fallback = await caches.match('/');
+          if (fallback) return fallback;
+        }
+        return new Response('Offline', { status: 503, statusText: 'Offline' });
+      })
   );
 });

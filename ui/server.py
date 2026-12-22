@@ -1878,7 +1878,7 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
         # Suppress default HTTP access logs so credentials/paths are never logged
         return
 
-    def send_security_headers(self, content_type: str, extra_headers=None):
+    def send_security_headers(self, content_type: str, extra_headers=None, cache_control="no-store, max-age=0"):
         self.send_header("Content-Type", content_type)
         self.send_header(
             "Content-Security-Policy",
@@ -1890,7 +1890,7 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Cache-Control", cache_control)
         if extra_headers:
             for k, v in extra_headers:
                 self.send_header(k, v)
@@ -1990,11 +1990,35 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(404, {"error": "Asset not found"})
                 return
             content = file_path.read_bytes()
+            extra_hdrs = []
+            cache_ctrl = "no-store, max-age=0"
+            if path == "/sw.js":
+                cache_ctrl = "no-cache"
+                extra_hdrs.append(("Service-Worker-Allowed", "/"))
+            elif path == "/manifest.webmanifest" or path.startswith("/assets/"):
+                cache_ctrl = "public, max-age=3600"
             self.send_response(200)
-            self.send_security_headers(ctype)
+            self.send_security_headers(ctype, extra_headers=extra_hdrs or None, cache_control=cache_ctrl)
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
             self.wfile.write(content)
+            return
+
+        if path == "/ca.crt":
+            for ca_cand in (Path("/var/www/captive/ca.crt"), Path("/etc/nginx/ssl/NioxonCA.pem")):
+                if ca_cand.is_file():
+                    content = ca_cand.read_bytes()
+                    self.send_response(200)
+                    self.send_security_headers(
+                        "application/x-x509-ca-cert",
+                        extra_headers=[("Content-Disposition", 'attachment; filename="NioxonCA.crt"')],
+                        cache_control="public, max-age=3600",
+                    )
+                    self.send_header("Content-Length", str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
+            self.send_json(404, {"error": "Local CA certificate not generated yet (run 09-ssl.sh)."})
             return
 
         if path == "/api/session":

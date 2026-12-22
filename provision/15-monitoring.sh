@@ -84,4 +84,47 @@ EOF
   systemctl restart nioxon-ui.service 2>/dev/null || true
 fi
 
-echo "✔ API health monitoring, always-on Setup UI (port 9090), and watchdog active"
+# Configure HTTPS Nginx reverse proxy for Setup UI so PWA Install works over LAN & Wi-Fi (Secure Context)
+if command -v nginx >/dev/null 2>&1 && [ -f /etc/nginx/snippets/nioxon-ssl.conf ]; then
+  DOMAIN="${SITE_DOMAIN:-nioxplay.lan}"
+  cat > /etc/nginx/sites-available/nioxon-setup-ui.conf <<EOF
+server {
+    listen 443 ssl http2;
+    server_name setup.${DOMAIN} ui.${DOMAIN};
+    include /etc/nginx/snippets/nioxon-ssl.conf;
+
+    location / {
+        proxy_pass http://127.0.0.1:9090;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+
+server {
+    listen 9443 ssl http2;
+    server_name _;
+    include /etc/nginx/snippets/nioxon-ssl.conf;
+
+    location / {
+        proxy_pass http://127.0.0.1:9090;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+EOF
+  ln -sf /etc/nginx/sites-available/nioxon-setup-ui.conf /etc/nginx/sites-enabled/nioxon-setup-ui.conf
+  if command -v ufw >/dev/null 2>&1; then
+    ufw allow from 192.168.0.0/16 to any port 9443 proto tcp comment 'NIOXON Web UI HTTPS LAN/WiFi' 2>/dev/null || true
+    ufw allow from 10.0.0.0/8 to any port 9443 proto tcp comment 'NIOXON Web UI HTTPS 10/8' 2>/dev/null || true
+    ufw allow from 172.16.0.0/12 to any port 9443 proto tcp comment 'NIOXON Web UI HTTPS 172.16/12' 2>/dev/null || true
+  fi
+  nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true
+fi
+
+echo "✔ API health monitoring, always-on Setup UI (port 9090 + HTTPS 9443/setup), and watchdog active"

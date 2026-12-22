@@ -621,8 +621,8 @@
   }
 
   // PWA Service Worker & Install Prompt
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
   }
   let deferredInstallPrompt = null;
   window.addEventListener('beforeinstallprompt', (e) => {
@@ -631,15 +631,28 @@
     if ($('install-pwa-top-btn')) show($('install-pwa-top-btn'));
   });
   async function triggerPwaInstall() {
+    closeMoreDrawer();
+    if (!window.isSecureContext) {
+      const domain = $('site-domain')?.value?.trim() || 'nioxplay.lan';
+      const host = window.location.hostname || '192.168.1.2';
+      showToast(
+        `Browsers block PWA install on plain HTTP (${window.location.origin}). Open https://setup.${domain} or https://${host}:9443 (install Root CA at /ca.crt once), or open http://127.0.0.1:9090 locally.`,
+        true
+      );
+      return;
+    }
     if (deferredInstallPrompt) {
       deferredInstallPrompt.prompt();
       await deferredInstallPrompt.userChoice.catch(() => {});
       deferredInstallPrompt = null;
       if ($('install-pwa-top-btn')) hide($('install-pwa-top-btn'));
-      closeMoreDrawer();
     } else {
-      closeMoreDrawer();
-      showToast('In browser menu tap "Add to Home screen" / "Install app" to install Nioxon Edge PWA.');
+      const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+      showToast(
+        isIos
+          ? 'On iPhone/iPad Safari: tap the Share button → "Add to Home Screen" to install Nioxon Edge.'
+          : 'Tap browser menu (⋮) → "Install app" / "Add to Home screen". (If opened via self-signed HTTPS without Root CA, download /ca.crt first.)'
+      );
     }
   }
   if ($('install-pwa-top-btn')) $('install-pwa-top-btn').addEventListener('click', triggerPwaInstall);
