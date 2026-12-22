@@ -1033,12 +1033,28 @@ start_ui() {
 }
 
 link_bus() {
-  local code="${1:-}"
-  local cloud="${2:-https://master-api.nioxon.cloud}"
+  local code=""
+  local cloud="https://master-api.nioxon.cloud"
+  local sync_flag=""
   local api_dir="/var/www/nioxplay/api"
 
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --videos-only) sync_flag="--videos-only" ;;
+      --images-only) sync_flag="--images-only" ;;
+      --videos-first) sync_flag="--videos-first" ;;
+      https://*|http://*) cloud="$1" ;;
+      *)
+        if [ -z "$code" ]; then
+          code="$1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
   if [ -z "$code" ]; then
-    red "❌ Usage: sudo nioxon link-bus <ACTIVATION_CODE> [CLOUD_API_URL]"
+    red "❌ Usage: sudo nioxon link-bus <ACTIVATION_CODE> [CLOUD_API_URL] [--videos-only|--images-only]"
     exit 1
   fi
 
@@ -1050,14 +1066,50 @@ link_bus() {
   bold "🔗 Linking in-bus edge server with key ${code}..."
   if id "www-data" &>/dev/null; then
     sudo -u www-data php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud" || exit 1
-    bold "🔄 Running initial Ads & OTT Cloud catalog/media sync..."
+    bold "🔄 Running initial Ads & OTT Cloud catalog/media sync${sync_flag:+ ($sync_flag)}..."
     sudo -u www-data php "${api_dir}/artisan" niox:sync || true
-    sudo -u www-data php "${api_dir}/artisan" ott:sync-cloud || true
+    if [ -n "$sync_flag" ]; then
+      sudo -u www-data php "${api_dir}/artisan" ott:sync-cloud "$sync_flag" || true
+    else
+      sudo -u www-data php "${api_dir}/artisan" ott:sync-cloud || true
+    fi
   else
     php "${api_dir}/artisan" niox:provision "$code" --cloud="$cloud" || exit 1
-    bold "🔄 Running initial Ads & OTT Cloud catalog/media sync..."
+    bold "🔄 Running initial Ads & OTT Cloud catalog/media sync${sync_flag:+ ($sync_flag)}..."
     php "${api_dir}/artisan" niox:sync || true
-    php "${api_dir}/artisan" ott:sync-cloud || true
+    if [ -n "$sync_flag" ]; then
+      php "${api_dir}/artisan" ott:sync-cloud "$sync_flag" || true
+    else
+      php "${api_dir}/artisan" ott:sync-cloud || true
+    fi
+  fi
+}
+
+sync_cloud_cmd() {
+  local api_dir="/var/www/nioxplay/api"
+  local sync_args=()
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --videos-only|--images-only|--videos-first|--force) sync_args+=("$1") ;;
+      *)
+        red "❌ Unknown sync option: $1 (allowed: --videos-only, --images-only, --videos-first, --force)"
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  if [ ! -f "${api_dir}/artisan" ]; then
+    red "❌ Local edge API not installed at ${api_dir}. Run provisioning first."
+    exit 1
+  fi
+
+  bold "🔄 Running OTT Cloud sync ${sync_args[*]}..."
+  if id "www-data" &>/dev/null; then
+    sudo -u www-data php "${api_dir}/artisan" ott:sync-cloud "${sync_args[@]}"
+  else
+    php "${api_dir}/artisan" ott:sync-cloud "${sync_args[@]}"
   fi
 }
 
@@ -1075,6 +1127,7 @@ case "$ACTION" in
   retry)          retry_cmd "$@" ;;
   deploy|update)  deploy "$@" ;;
   link-bus)       link_bus "$@" ;;
+  sync-cloud)     sync_cloud_cmd "$@" ;;
   doctor|verify)  doctor ;;
   status)         status ;;
   restart)        restart_stack ;;
@@ -1095,6 +1148,8 @@ case "$ACTION" in
     echo ""
     echo "Operations & Maintenance Commands:"
     echo "  deploy | update                                       Fast production code update"
+    echo "  link-bus <KEY> [URL] [--videos-only|--images-only]    Link server to bus & sync cloud"
+    echo "  sync-cloud [--videos-only|--images-only|--force]      Run ott:sync-cloud with selected filter"
     echo "  doctor | verify                                       Run diagnostic audits"
     echo "  status                                                Display live services dashboard"
     echo "  restart                                               Safely restart all stack daemons"

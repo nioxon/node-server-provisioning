@@ -1438,6 +1438,9 @@ def start_cloud_sync_job(mode: str) -> tuple:
     if mode == "images":
         artisan_args = ["ott:sync-cloud", "--images-only"]
         label = "Posters & Catalog Sync (--images-only)"
+    elif mode == "videos":
+        artisan_args = ["ott:sync-cloud", "--videos-only"]
+        label = "Videos & HLS Only Sync (--videos-only)"
     elif mode == "full":
         artisan_args = ["ott:sync-cloud"]
         label = "Full Cloud Media & Video Sync (ott:sync-cloud)"
