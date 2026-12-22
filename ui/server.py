@@ -100,6 +100,7 @@ STATIC_FILES = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/sync-panel.js": ("sync-panel.js", "application/javascript; charset=utf-8"),
+    "/library-panel.js": ("library-panel.js", "application/javascript; charset=utf-8"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
     "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
     "/assets/logo-full.png": ("assets/logo-full.png", "image/png"),
@@ -1451,29 +1452,10 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
 
 
 # ---------------- Cloud Media & Catalog Sync Helpers ----------------
-def start_cloud_sync_job(mode: str) -> tuple:
+def _launch_artisan_sync_worker(artisan_args: list, label: str, initial_phase: str) -> tuple:
     if not (OTT_API_DIR / "artisan").is_file():
         return False, f"OTT API not installed yet at {OTT_API_DIR}."
-
     artisan = str(OTT_API_DIR / "artisan")
-    if mode == "images":
-        artisan_args = ["ott:sync-cloud", "--images-only", "--concurrency=8"]
-        label = "Posters & Catalog Sync"
-        initial_phase = "catalog"
-    elif mode == "videos":
-        artisan_args = ["ott:sync-cloud", "--videos-only", "--concurrency=6"]
-        label = "Videos & HLS Only Sync"
-        initial_phase = "catalog"
-    elif mode == "full":
-        artisan_args = ["ott:sync-cloud", "--concurrency=6"]
-        label = "Full Cloud Media & Video Sync"
-        initial_phase = "catalog"
-    elif mode == "ads":
-        artisan_args = ["niox:sync"]
-        label = "Ads & Telemetry Sync"
-        initial_phase = "ads"
-    else:
-        return False, "Unsupported sync mode."
 
     with state_lock:
         if sync_state["running"]:
@@ -1567,7 +1549,6 @@ def start_cloud_sync_job(mode: str) -> tuple:
                         sync_state["cached_count"] = int(dm.group(4))
                         sync_state["failed_count"] = int(dm.group(5))
 
-                    # Avoid flooding log tail with intermediate tick lines
                     if not m or "|" not in cleaned or "FAILED" in cleaned or sync_state["done_items"] == sync_state["total_items"]:
                         buf = sync_state["log"]
                         sync_state["log"] = (buf + "\n" + cleaned)[-16000:]
@@ -1591,6 +1572,74 @@ def start_cloud_sync_job(mode: str) -> tuple:
 
     threading.Thread(target=worker, daemon=True).start()
     return True, f"Started {label}"
+
+
+def start_cloud_sync_job(mode: str) -> tuple:
+    if mode == "images":
+        return _launch_artisan_sync_worker(["ott:sync-cloud", "--images-only", "--concurrency=8"], "Posters & Catalog Sync", "catalog")
+    if mode == "videos":
+        return _launch_artisan_sync_worker(["ott:sync-cloud", "--videos-only", "--concurrency=6"], "Videos & HLS Only Sync", "catalog")
+    if mode == "full":
+        return _launch_artisan_sync_worker(["ott:sync-cloud", "--concurrency=6"], "Full Cloud Media & Video Sync", "catalog")
+    if mode == "ads":
+        return _launch_artisan_sync_worker(["niox:sync"], "Ads & Telemetry Sync", "ads")
+    return False, "Unsupported sync mode."
+
+
+def _run_artisan_json(artisan_args: list, timeout_sec: int = 25) -> tuple:
+    if not (OTT_API_DIR / "artisan").is_file():
+        return False, {"error": f"OTT API not installed yet at {OTT_API_DIR}."}
+    artisan = str(OTT_API_DIR / "artisan")
+    check_user = subprocess.run(["id", "www-data"], capture_output=True)
+    if check_user.returncode == 0 and os.geteuid() == 0:
+        cmd = ["sudo", "-u", "www-data", "php", artisan] + artisan_args
+    else:
+        cmd = ["php", artisan] + artisan_args
+    rc, out, err = run_cmd(cmd, timeout=timeout_sec)
+    raw = (out or "").strip()
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {"ok": False, "error": (err or raw or f"Artisan exited {rc}")[:240]}
+    return (rc == 0 and bool(parsed.get("ok", rc == 0))), parsed
+
+
+def get_library_list(media_type: str, status_filter: str, search: str) -> tuple:
+    if media_type not in ("all", "movies", "series", "masala", "ads"):
+        media_type = "all"
+    if status_filter not in ("all", "downloaded", "missing"):
+        status_filter = "all"
+    clean_search = re.sub(r"[\r\n\0]+", "", search or "")[:80]
+    args = ["ott:library", "list", f"--type={media_type}", f"--status={status_filter}"]
+    if clean_search:
+        args.append(f"--search={clean_search}")
+    return _run_artisan_json(args, timeout_sec=30)
+
+
+def start_library_fetch_job(media_type: str, item_id: int = 0, missing_only: bool = False) -> tuple:
+    if media_type not in ("all", "movies", "movie", "series", "episode", "masala", "ads", "ad"):
+        return False, "Unsupported media library type."
+    if missing_only:
+        return _launch_artisan_sync_worker(
+            ["ott:library", "fetch", f"--type={media_type}", "--missing"],
+            f"Fetch Missing ({media_type})",
+            "media",
+        )
+    if item_id <= 0:
+        return False, "Valid item ID is required."
+    return _launch_artisan_sync_worker(
+        ["ott:library", "fetch", f"--type={media_type}", f"--id={item_id}"],
+        f"Fetch {media_type} #{item_id}",
+        "media",
+    )
+
+
+def delete_library_item_local(media_type: str, item_id: int) -> tuple:
+    if media_type not in ("movie", "movies", "episode", "series", "masala", "ad", "ads"):
+        return False, {"error": "Unsupported media type."}
+    if item_id <= 0:
+        return False, {"error": "Invalid item ID."}
+    return _run_artisan_json(["ott:library", "delete-local", f"--type={media_type}", f"--id={item_id}"], timeout_sec=20)
 
 
 def stop_cloud_sync_job() -> tuple:
@@ -2199,6 +2248,15 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             self.send_json(200, get_auto_sync_payload())
             return
 
+        if path == "/api/library":
+            qs = urllib.parse.parse_qs(parsed.query)
+            media_type = qs.get("type", ["all"])[0].strip().lower()
+            status_filter = qs.get("status", ["all"])[0].strip().lower()
+            search = qs.get("search", [""])[0]
+            ok, data = get_library_list(media_type, status_filter, search)
+            self.send_json(200 if ok else 500, data)
+            return
+
         if path == "/api/qr/config":
             env_map = parse_runtime_env()
             master = get_master_info()
@@ -2340,6 +2398,39 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "message": msg})
             return
 
+        if path == "/api/library/fetch":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            media_type = str(payload.get("type", "all")).strip().lower()
+            missing_only = bool(payload.get("missing_only", False))
+            try:
+                item_id = int(payload.get("id", 0) or 0)
+            except (TypeError, ValueError):
+                item_id = 0
+            ok, msg = start_library_fetch_job(media_type, item_id=item_id, missing_only=missing_only)
+            if not ok:
+                code = 409 if "already running" in msg or "Another" in msg else 400
+                self.send_json(code, {"error": msg})
+                return
+            self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/library/delete-local":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            media_type = str(payload.get("type", "")).strip().lower()
+            try:
+                item_id = int(payload.get("id", 0) or 0)
+            except (TypeError, ValueError):
+                item_id = 0
+            ok, data = delete_library_item_local(media_type, item_id)
+            self.send_json(200 if ok else 400, data)
+            return
+
         if path == "/api/sync/autosync":
             payload, err = self.read_json_body()
             if err:
@@ -2401,6 +2492,39 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(409, {"error": msg})
                 return
             self.send_json(200, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/library/fetch":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            media_type = str(payload.get("type", "all")).strip().lower()
+            missing_only = bool(payload.get("missing_only", False))
+            try:
+                item_id = int(payload.get("id", 0) or 0)
+            except (TypeError, ValueError):
+                item_id = 0
+            ok, msg = start_library_fetch_job(media_type, item_id=item_id, missing_only=missing_only)
+            if not ok:
+                code = 409 if "already running" in msg or "Another" in msg else 400
+                self.send_json(code, {"error": msg})
+                return
+            self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/library/delete-local":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            media_type = str(payload.get("type", "")).strip().lower()
+            try:
+                item_id = int(payload.get("id", 0) or 0)
+            except (TypeError, ValueError):
+                item_id = 0
+            ok, data = delete_library_item_local(media_type, item_id)
+            self.send_json(200 if ok else 400, data)
             return
 
         if path == "/api/sync/autosync":
@@ -2522,6 +2646,39 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(409, {"error": msg})
                 return
             self.send_json(200, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/library/fetch":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            media_type = str(payload.get("type", "all")).strip().lower()
+            missing_only = bool(payload.get("missing_only", False))
+            try:
+                item_id = int(payload.get("id", 0) or 0)
+            except (TypeError, ValueError):
+                item_id = 0
+            ok, msg = start_library_fetch_job(media_type, item_id=item_id, missing_only=missing_only)
+            if not ok:
+                code = 409 if "already running" in msg or "Another" in msg else 400
+                self.send_json(code, {"error": msg})
+                return
+            self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/library/delete-local":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            media_type = str(payload.get("type", "")).strip().lower()
+            try:
+                item_id = int(payload.get("id", 0) or 0)
+            except (TypeError, ValueError):
+                item_id = 0
+            ok, data = delete_library_item_local(media_type, item_id)
+            self.send_json(200 if ok else 400, data)
             return
 
         if path == "/api/sync/autosync":

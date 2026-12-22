@@ -1,9 +1,10 @@
-const CACHE_NAME = 'nioxon-edge-ui-v2';
+const CACHE_NAME = 'nioxon-edge-ui-v3';
 const CORE_SHELL = [
   '/',
   '/style.css',
   '/app.js',
   '/sync-panel.js',
+  '/library-panel.js',
   '/manifest.webmanifest',
   '/assets/pwa-icon-192.png',
   '/assets/pwa-icon-512.png'

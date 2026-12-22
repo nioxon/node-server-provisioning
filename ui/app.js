@@ -78,6 +78,9 @@
     if (window.NioxSyncPanel) {
       window.NioxSyncPanel.init({ apiGet, apiPost, showToast, clearToast, show, hide });
     }
+    if (window.NioxLibraryPanel) {
+      window.NioxLibraryPanel.init({ apiGet, apiPost, showToast, clearToast, show, hide, openConfirmModal, openTab });
+    }
     loadQrPosterConfig();
     if (!pollTimer) {
       pollTimer = setInterval(() => {
@@ -552,7 +555,7 @@
     document.querySelectorAll('.tab').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tabName);
     });
-    const moreTabs = ['setup', 'installer', 'cloner', 'guide'];
+    const moreTabs = ['qr', 'setup', 'installer', 'cloner', 'guide'];
     document.querySelectorAll('.bottom-nav-btn[data-tab]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tabName);
     });
@@ -569,6 +572,8 @@
       renderQrPosterPreview();
     } else if (tabName === 'sync' && window.NioxSyncPanel) {
       window.NioxSyncPanel.refresh();
+    } else if (tabName === 'library' && window.NioxLibraryPanel) {
+      window.NioxLibraryPanel.refresh();
     }
   }
 

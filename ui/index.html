@@ -61,6 +61,7 @@
         <button type="button" class="tab" data-tab="installer">Installer &amp; Logs</button>
         <button type="button" class="tab" data-tab="dashboard">Status &amp; Tools</button>
         <button type="button" class="tab" data-tab="sync">Cloud Sync</button>
+        <button type="button" class="tab" data-tab="library">Media Library</button>
         <button type="button" class="tab" data-tab="wifi">Wi-Fi (Netplan)</button>
         <button type="button" class="tab" data-tab="qr">Wi-Fi QR Poster</button>
         <button type="button" class="tab" data-tab="cloner">LAN Cloner</button>
@@ -817,6 +818,79 @@
           </div>
         </div>
       </section>
+
+      <!-- Dedicated Tab: Full Offline Media Library (Movies, Web-Series, Masala & Ads) -->
+      <section id="tab-library" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Offline Media Library &amp; Content Manager</h2>
+              <p class="muted small">Inspect all Movies, Web-Series Episodes, Masala Shorts &amp; Ads Creatives in database — fetch missing files from cloud or free disk space.</p>
+            </div>
+            <div class="row-actions">
+              <button id="lib-fetch-missing-btn" type="button" class="btn btn-primary btn-sm">Fetch All Missing</button>
+              <button id="lib-refresh-btn" type="button" class="btn btn-ghost btn-sm">Refresh</button>
+            </div>
+          </div>
+
+          <div class="grid-4 mt-sm">
+            <div class="stat-box">
+              <span class="muted small">Total DB Titles</span>
+              <strong id="lib-total-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Offline Ready</span>
+              <strong id="lib-ready-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Cloud Only (Missing)</span>
+              <strong id="lib-missing-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Media Size on Disk</span>
+              <strong id="lib-size-val">--</strong>
+            </div>
+          </div>
+
+          <div class="lib-toolbar mt-md">
+            <div class="lib-cats" role="tablist" aria-label="Media category">
+              <button type="button" class="lib-cat-btn active" data-cat="all">All</button>
+              <button type="button" class="lib-cat-btn" data-cat="movies">Movies</button>
+              <button type="button" class="lib-cat-btn" data-cat="series">Web-Series</button>
+              <button type="button" class="lib-cat-btn" data-cat="masala">Masala</button>
+              <button type="button" class="lib-cat-btn" data-cat="ads">Ads</button>
+            </div>
+
+            <div class="lib-filters">
+              <input id="lib-search-input" type="search" placeholder="Search title, series, filename...">
+              <select id="lib-status-filter">
+                <option value="all">All Status</option>
+                <option value="missing">Cloud Only (Not Downloaded)</option>
+                <option value="downloaded">Offline Ready</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="lib-active-banner" class="alert alert-ok hidden mt-sm"></div>
+
+          <div class="table-wrap mt-sm">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th>Title / Details / Path</th>
+                  <th>Status</th>
+                  <th>Size</th>
+                  <th>Manage</th>
+                </tr>
+              </thead>
+              <tbody id="lib-table-body">
+                <tr><td colspan="5" class="muted small">Loading media library...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- Fixed Mobile-App Bottom Footer Menu Bar -->
@@ -829,13 +903,13 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 1-15.3 6.36L3 16"/><path d="M3 12A9 9 0 0 1 18.3 5.64L21 8"/><path d="M21 3v5h-5"/><path d="M3 21v-5h5"/></svg>
         <span>Cloud Sync</span>
       </button>
+      <button type="button" class="bottom-nav-btn" data-tab="library">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>Library</span>
+      </button>
       <button type="button" class="bottom-nav-btn" data-tab="wifi">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
         <span>Wi-Fi</span>
-      </button>
-      <button type="button" class="bottom-nav-btn" data-tab="qr">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2"/></svg>
-        <span>QR Card</span>
       </button>
       <button type="button" class="bottom-nav-btn" id="mobile-more-btn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
@@ -850,12 +924,16 @@
         <div class="card-header">
           <div>
             <h3>All Server Modules &amp; Tools</h3>
-            <p class="muted small">Quick access to provisioning, LAN cloning, guide &amp; PWA app</p>
+            <p class="muted small">Quick access to QR standee, provisioning, LAN cloning &amp; PWA</p>
           </div>
           <button id="more-drawer-close" type="button" class="btn btn-ghost btn-sm">Close</button>
         </div>
 
         <div class="more-grid">
+          <button type="button" class="more-tile" data-tab="qr">
+            <strong>Wi-Fi QR Poster</strong>
+            <span class="muted small">PhonePe-style printable bus QR</span>
+          </button>
           <button type="button" class="more-tile" data-tab="setup">
             <strong>Setup Wizard</strong>
             <span class="muted small">EAP225 LAN, USB Wi-Fi, Git PAT</span>
@@ -899,6 +977,7 @@
   <!-- Dedicated Print Output Container (hidden on screen, printed cleanly via @media print) -->
   <div id="qr-print-sheet" class="qr-print-sheet" aria-hidden="true"></div>
   <script src="/sync-panel.js"></script>
+  <script src="/library-panel.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
