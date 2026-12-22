@@ -96,7 +96,12 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/qr-engine.js": ("qr-engine.js", "application/javascript; charset=utf-8"),
+    "/qr-poster.js": ("qr-poster.js", "application/javascript; charset=utf-8"),
+    "/assets/logo-full.png": ("assets/logo-full.png", "image/png"),
+    "/assets/logo-icon.png": ("assets/logo-icon.png", "image/png"),
 }
+QR_POSTER_FILE = CONFIG_DIR / "qr_poster.json"
 
 state_lock = threading.Lock()
 sessions = {}  # sid -> {"csrf": str, "expires": float}
@@ -1910,6 +1915,33 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"sync": sstate, "master": get_master_info()})
             return
 
+        if path == "/api/qr/config":
+            env_map = parse_runtime_env()
+            master = get_master_info()
+            saved = {}
+            if QR_POSTER_FILE.is_file():
+                try:
+                    raw_saved = json.loads(QR_POSTER_FILE.read_text(encoding="utf-8"))
+                    if isinstance(raw_saved, dict):
+                        saved = raw_saved
+                except (OSError, json.JSONDecodeError):
+                    saved = {}
+            cfg = {
+                "bus_wifi_ssid": str(saved.get("bus_wifi_ssid") or "NioxPlay-Bus")[:32],
+                "bus_wifi_security": "WPA" if saved.get("bus_wifi_security") == "WPA" else "nopass",
+                "bus_wifi_password": str(saved.get("bus_wifi_password") or "")[:63],
+                "edge_ip": str(saved.get("edge_ip") or env_map.get("LAN_IP", "192.168.1.2")),
+                "portal_domain": str(saved.get("portal_domain") or env_map.get("SITE_DOMAIN", "nioxplay.lan")),
+                "bus_number": str(saved.get("bus_number") or master.get("bus_id") or master.get("device_id") or "")[:40],
+                "operator_name": str(saved.get("operator_name") or "0-DATA IN-BUS ENTERTAINMENT")[:48],
+                "card_size": str(saved.get("card_size") or "standee_4x6"),
+                "theme": str(saved.get("theme") or "phonepe_classic"),
+                "show_password": bool(saved.get("show_password", True)),
+                "embed_logo": bool(saved.get("embed_logo", True)),
+            }
+            self.send_json(200, {"qr": cfg})
+            return
+
         self.send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self):
@@ -2177,6 +2209,59 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                     "subnet_overlap": overlap,
                 },
             )
+            return
+
+        if path == "/api/qr/config":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            ssid = str(payload.get("bus_wifi_ssid", "")).strip()
+            if not ssid or len(ssid) > 32:
+                self.send_json(400, {"error": "Bus Wi-Fi SSID must be 1 to 32 characters."})
+                return
+            sec = "WPA" if payload.get("bus_wifi_security") == "WPA" else "nopass"
+            pw = str(payload.get("bus_wifi_password", ""))
+            if sec == "WPA" and (len(pw) < 8 or len(pw) > 63):
+                self.send_json(400, {"error": "WPA2 Wi-Fi password must be 8 to 63 characters."})
+                return
+            edge_ip = str(payload.get("edge_ip", "192.168.1.2")).strip()
+            try:
+                ipaddress.IPv4Address(edge_ip)
+            except ipaddress.AddressValueError:
+                self.send_json(400, {"error": "Invalid Edge Server IPv4 address."})
+                return
+            portal_domain = str(payload.get("portal_domain", "nioxplay.lan")).strip().lower()
+            if portal_domain and not DOMAIN_RE.match(portal_domain):
+                self.send_json(400, {"error": "Invalid portal domain."})
+                return
+            card_size = str(payload.get("card_size", "standee_4x6"))
+            if card_size not in ("standee_4x6", "poster_a5", "sticker_4x5", "square_4x4"):
+                card_size = "standee_4x6"
+            theme = "nioxplay_dark" if payload.get("theme") == "nioxplay_dark" else "phonepe_classic"
+
+            clean_cfg = {
+                "bus_wifi_ssid": ssid,
+                "bus_wifi_security": sec,
+                "bus_wifi_password": pw if sec == "WPA" else "",
+                "edge_ip": edge_ip,
+                "portal_domain": portal_domain or "nioxplay.lan",
+                "bus_number": str(payload.get("bus_number", "")).strip()[:40],
+                "operator_name": str(payload.get("operator_name", "0-DATA IN-BUS ENTERTAINMENT")).strip()[:48]
+                or "0-DATA IN-BUS ENTERTAINMENT",
+                "card_size": card_size,
+                "theme": theme,
+                "show_password": bool(payload.get("show_password", True)),
+                "embed_logo": bool(payload.get("embed_logo", True)),
+            }
+            try:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                QR_POSTER_FILE.write_text(json.dumps(clean_cfg, indent=2), encoding="utf-8")
+                os.chmod(QR_POSTER_FILE, 0o600)
+            except OSError as exc:
+                self.send_json(500, {"error": f"Failed to save QR defaults: {exc}"})
+                return
+            self.send_json(200, {"ok": True, "qr": clean_cfg, "message": "QR poster defaults saved for this bus."})
             return
 
         self.send_json(404, {"error": "Endpoint not found"})

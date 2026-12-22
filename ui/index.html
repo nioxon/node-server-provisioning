@@ -48,6 +48,7 @@
         <button type="button" class="tab" data-tab="guide">4. EAP225 Guide</button>
         <button type="button" class="tab" data-tab="cloner">5. LAN Cloner</button>
         <button type="button" class="tab" data-tab="wifi">6. Wi-Fi (Netplan)</button>
+        <button type="button" class="tab" data-tab="qr">7. Wi-Fi QR Poster</button>
       </nav>
 
       <div id="global-toast" class="alert hidden" role="status"></div>
@@ -529,6 +530,113 @@
           </div>
         </div>
       </section>
+
+      <!-- Tab 7: Printable Bus Wi-Fi QR Poster Generator -->
+      <section id="tab-qr" class="tab-panel hidden">
+        <div class="grid-2">
+          <form id="qr-poster-form" class="card stack-sm">
+            <div class="card-header">
+              <div>
+                <h2>Bus Wi-Fi QR Generator (PhonePe Standee Style)</h2>
+                <p class="muted small">Generate printable high-DPI QR cards with NioxPlay logo, Wi-Fi auto-join details &amp; Bus Server IP.</p>
+              </div>
+              <button id="qr-save-btn" type="submit" class="btn btn-secondary btn-sm">Save Defaults</button>
+            </div>
+
+            <div class="row-2">
+              <label class="field">
+                <span>Bus Passenger Wi-Fi SSID (EAP225)</span>
+                <input id="qr-ssid" type="text" maxlength="32" required value="NioxPlay-Bus" placeholder="e.g. NioxPlay-Bus">
+              </label>
+              <label class="field">
+                <span>Wi-Fi Security</span>
+                <select id="qr-security">
+                  <option value="nopass">Open (No Password — Recommended)</option>
+                  <option value="WPA">WPA / WPA2 Password</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="row-2 hidden" id="qr-pass-row">
+              <label class="field">
+                <span>Bus Wi-Fi Password</span>
+                <input id="qr-password" type="text" maxlength="63" placeholder="8–63 characters">
+              </label>
+              <label class="checkbox-row" style="align-self: end; padding-bottom: 10px;">
+                <input id="qr-show-pass" type="checkbox" checked>
+                <span>Print password on card</span>
+              </label>
+            </div>
+
+            <div class="row-2">
+              <label class="field">
+                <span>Edge Server IP (Embedded in QR)</span>
+                <input id="qr-edge-ip" type="text" required value="192.168.1.2" placeholder="192.168.1.2">
+              </label>
+              <label class="field">
+                <span>Portal Domain</span>
+                <input id="qr-domain" type="text" value="nioxplay.lan" placeholder="nioxplay.lan">
+              </label>
+            </div>
+
+            <div class="row-2">
+              <label class="field">
+                <span>Bus / Coach Number (Optional)</span>
+                <input id="qr-bus-no" type="text" maxlength="40" placeholder="e.g. MH-12-NX-1042">
+              </label>
+              <label class="field">
+                <span>Header Subtitle / Travels Name</span>
+                <input id="qr-operator" type="text" maxlength="48" value="0-DATA IN-BUS ENTERTAINMENT" placeholder="e.g. Laxmi Travels">
+              </label>
+            </div>
+
+            <div class="row-2">
+              <label class="field">
+                <span>Printable Card Size (300 DPI)</span>
+                <select id="qr-size">
+                  <option value="standee_4x6">Standee 4×6 in (1200×1800 px)</option>
+                  <option value="poster_a5">A5 Bus Poster (1748×2480 px)</option>
+                  <option value="sticker_4x5">Seat-Back Sticker 4×5 in (1200×1500 px)</option>
+                  <option value="square_4x4">Square Sticker 4×4 in (1200×1200 px)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Poster Theme</span>
+                <select id="qr-theme">
+                  <option value="phonepe_classic">PhonePe Purple / White Standee</option>
+                  <option value="nioxplay_dark">NioxPlay Midnight Cinema</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="qr-embed-logo" type="checkbox" checked>
+              <span>Embed NioxPlay logo badge in QR center (High ECC-H scan reliability)</span>
+            </label>
+
+            <div class="stat-box">
+              <span class="muted small">Encoded QR Payload (<span id="qr-meta-info">--</span>)</span>
+              <code id="qr-payload-preview" class="small" style="word-break: break-all;">--</code>
+            </div>
+
+            <div class="row-actions mt-sm">
+              <button id="qr-download-btn" type="button" class="btn btn-primary">Download Printable PNG</button>
+              <button id="qr-print-single-btn" type="button" class="btn btn-secondary">Print / Save PDF (Single)</button>
+              <button id="qr-print-4up-btn" type="button" class="btn btn-ghost">Print A4 4-Up Sheet</button>
+            </div>
+          </form>
+
+          <div class="card qr-preview-panel">
+            <div class="card-header">
+              <h2>Live Print Preview</h2>
+              <span id="qr-dims-pill" class="pill pill-ready">1200 × 1800 px</span>
+            </div>
+            <div class="qr-canvas-stage">
+              <canvas id="qr-poster-canvas"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- Custom In-Page Confirmation Modal (replaces native confirm()) -->
@@ -542,7 +650,10 @@
         </div>
       </div>
     </div>
-  </div>
+  <!-- Dedicated Print Output Container (hidden on screen, printed cleanly via @media print) -->
+  <div id="qr-print-sheet" class="qr-print-sheet" aria-hidden="true"></div>
+  <script src="/qr-engine.js"></script>
+  <script src="/qr-poster.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

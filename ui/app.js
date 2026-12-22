@@ -72,6 +72,7 @@
     refreshCloneStatus();
     loadWifiManager(false);
     refreshSyncStatus();
+    loadQrPosterConfig();
     if (!pollTimer) {
       pollTimer = setInterval(() => {
         refreshStatus();
@@ -906,6 +907,134 @@
       }
     });
   });
+
+  // ---------------- Bus Wi-Fi QR Poster Generator ----------------
+  function readQrPosterInputs() {
+    return {
+      bus_wifi_ssid: $('qr-ssid').value.trim() || 'NioxPlay-Bus',
+      bus_wifi_security: $('qr-security').value === 'WPA' ? 'WPA' : 'nopass',
+      bus_wifi_password: $('qr-password').value,
+      edge_ip: $('qr-edge-ip').value.trim() || '192.168.1.2',
+      portal_domain: $('qr-domain').value.trim() || 'nioxplay.lan',
+      bus_number: $('qr-bus-no').value.trim(),
+      operator_name: $('qr-operator').value.trim() || '0-DATA IN-BUS ENTERTAINMENT',
+      card_size: $('qr-size').value || 'standee_4x6',
+      theme: $('qr-theme').value || 'phonepe_classic',
+      show_password: $('qr-show-pass').checked,
+      embed_logo: $('qr-embed-logo').checked,
+    };
+  }
+
+  function toggleQrPasswordVisibility() {
+    if ($('qr-security').value === 'WPA') {
+      show($('qr-pass-row'));
+    } else {
+      hide($('qr-pass-row'));
+    }
+  }
+
+  async function renderQrPosterPreview() {
+    if (!window.NioxQrPoster || !window.NioxQrEngine) return;
+    const cfg = readQrPosterInputs();
+    const canvas = $('qr-poster-canvas');
+    try {
+      const info = await window.NioxQrPoster.renderPosterCanvas(canvas, cfg);
+      $('qr-payload-preview').textContent = info.payload;
+      $('qr-meta-info').textContent = `QR v${info.version} • ECC-${info.eccLevel}`;
+      $('qr-dims-pill').textContent = `${info.width} × ${info.height} px`;
+    } catch (err) {
+      $('qr-payload-preview').textContent = err.message || 'Unable to generate QR.';
+    }
+  }
+
+  async function loadQrPosterConfig() {
+    if (!csrfToken) return;
+    try {
+      const data = await apiGet('/api/qr/config');
+      const q = data.qr || {};
+      $('qr-ssid').value = q.bus_wifi_ssid || 'NioxPlay-Bus';
+      $('qr-security').value = q.bus_wifi_security === 'WPA' ? 'WPA' : 'nopass';
+      $('qr-password').value = q.bus_wifi_password || '';
+      $('qr-edge-ip').value = q.edge_ip || '192.168.1.2';
+      $('qr-domain').value = q.portal_domain || 'nioxplay.lan';
+      $('qr-bus-no').value = q.bus_number || '';
+      $('qr-operator').value = q.operator_name || '0-DATA IN-BUS ENTERTAINMENT';
+      $('qr-size').value = q.card_size || 'standee_4x6';
+      $('qr-theme').value = q.theme || 'phonepe_classic';
+      $('qr-show-pass').checked = q.show_password !== false;
+      $('qr-embed-logo').checked = q.embed_logo !== false;
+    } catch {
+      // Keep sensible form defaults if endpoint not loaded
+    } finally {
+      toggleQrPasswordVisibility();
+      renderQrPosterPreview();
+    }
+  }
+
+  [
+    'qr-ssid', 'qr-security', 'qr-password', 'qr-show-pass',
+    'qr-edge-ip', 'qr-domain', 'qr-bus-no', 'qr-operator',
+    'qr-size', 'qr-theme', 'qr-embed-logo'
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    const evt = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
+    el.addEventListener(evt, () => {
+      if (id === 'qr-security') toggleQrPasswordVisibility();
+      renderQrPosterPreview();
+    });
+  });
+
+  $('qr-poster-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    clearToast();
+    const btn = $('qr-save-btn');
+    btn.disabled = true;
+    try {
+      const res = await apiPost('/api/qr/config', readQrPosterInputs());
+      showToast(res.message || 'QR poster defaults saved.');
+      await renderQrPosterPreview();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('qr-download-btn').addEventListener('click', async () => {
+    await renderQrPosterPreview();
+    const cfg = readQrPosterInputs();
+    const canvas = $('qr-poster-canvas');
+    const safeTag = (cfg.bus_number || cfg.bus_wifi_ssid || 'bus').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    const link = document.createElement('a');
+    link.download = `NioxPlay-WiFi-QR-${safeTag}-${cfg.card_size}.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+    showToast('Downloaded printable 300 DPI QR poster PNG.');
+  });
+
+  async function printQrSheet(mode) {
+    await renderQrPosterPreview();
+    const cfg = readQrPosterInputs();
+    const canvas = $('qr-poster-canvas');
+    const dataUrl = canvas.toDataURL('image/png');
+    const sheet = $('qr-print-sheet');
+    sheet.replaceChildren();
+
+    const preset = window.NioxQrPoster?.SIZE_PRESETS?.[cfg.card_size];
+    sheet.className = 'qr-print-sheet ' + (mode === '4up' ? 'print-grid-4up' : (preset?.printClass || 'print-single-4x6'));
+    const copies = mode === '4up' ? 4 : 1;
+    for (let i = 0; i < copies; i += 1) {
+      const img = document.createElement('img');
+      img.src = dataUrl;
+      img.alt = 'NioxPlay Bus Wi-Fi QR';
+      sheet.appendChild(img);
+    }
+    setTimeout(() => window.print(), 80);
+  }
+
+  $('qr-print-single-btn').addEventListener('click', () => printQrSheet('single'));
+  $('qr-print-4up-btn').addEventListener('click', () => printQrSheet('4up'));
 
   // Initial session check
   (async () => {

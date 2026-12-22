@@ -461,3 +461,97 @@ code {
   background: rgba(99, 102, 241, 0.22);
   color: #c7d2fe;
 }
+
+/* Printable Bus Wi-Fi QR Poster */
+.qr-preview-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.qr-canvas-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0b0f1b;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  padding: 18px;
+  min-height: 460px;
+}
+
+#qr-poster-canvas {
+  max-width: 100%;
+  max-height: 620px;
+  width: auto;
+  height: auto;
+  border-radius: 10px;
+  box-shadow: 0 22px 50px rgba(0, 0, 0, 0.65);
+}
+
+.qr-print-sheet {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 8mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    margin: 0;
+    padding: 0;
+  }
+
+  #app {
+    display: none !important;
+  }
+
+  #qr-print-sheet {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+  }
+
+  #qr-print-sheet.print-grid-4up {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10mm;
+    align-items: center;
+    justify-items: center;
+    padding: 4mm;
+  }
+
+  #qr-print-sheet.print-grid-4up img {
+    width: 100%;
+    max-width: 90mm;
+    max-height: 132mm;
+    object-fit: contain;
+    border: 1px dashed #cbd5e1;
+  }
+
+  #qr-print-sheet.print-single-4x6 img {
+    width: 4in;
+    height: 6in;
+    object-fit: contain;
+  }
+
+  #qr-print-sheet.print-single-a5 img {
+    width: 148mm;
+    height: 210mm;
+    object-fit: contain;
+  }
+
+  #qr-print-sheet.print-single-4x5 img {
+    width: 4in;
+    height: 5in;
+    object-fit: contain;
+  }
+
+  #qr-print-sheet.print-single-4x4 img {
+    width: 4in;
+    height: 4in;
+    object-fit: contain;
+  }
+}
