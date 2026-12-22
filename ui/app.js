@@ -86,6 +86,14 @@
         if (window.NioxSyncPanel) window.NioxSyncPanel.refresh();
       }, 2500);
     }
+    window.onNioxSyncRunningChange = (running) => {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(() => {
+        refreshStatus();
+        refreshCloneStatus();
+        if (window.NioxSyncPanel) window.NioxSyncPanel.refresh();
+      }, running ? 900 : 2500);
+    };
   }
 
   function setSelectOptions(selectEl, items, selectedVal, emptyLabel) {

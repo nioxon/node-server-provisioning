@@ -257,59 +257,124 @@
 
       <!-- Dedicated Tab: Cloud Sync & Offline-First Auto-Sync Cron -->
       <section id="tab-sync" class="tab-panel hidden">
-        <div class="card">
+        <!-- Hero Telemetry & Live Progress Card -->
+        <div class="card sync-hero-card">
           <div class="card-header">
             <div>
-              <h2>Cloud Catalog, Video &amp; Ads Sync</h2>
-              <p class="muted small">Offline-safe sync engine: skips cached media, preserves all unsent local ad logs while offline, and flushes cleanly when internet returns.</p>
+              <h2>Cloud Media &amp; Ads Sync Center</h2>
+              <p class="muted small">8× parallel CDN downloads with HTTP Range resume, offline ad-log queue safety &amp; zero duplicate transfers.</p>
             </div>
-            <span id="sync-status-pill" class="pill pill-neutral">Idle</span>
+            <div class="row-actions">
+              <span id="autosync-net-pill" class="pill pill-neutral">Checking Link...</span>
+              <span id="sync-status-pill" class="pill pill-neutral">Idle</span>
+              <button id="sync-stop-btn" type="button" class="btn btn-danger btn-sm hidden">Stop Sync</button>
+            </div>
           </div>
 
+          <!-- 4-Stage Visual Stepper -->
+          <div class="sync-stepper mt-sm" aria-label="Sync stage progress">
+            <div class="sync-step" data-stage="catalog"><span>1</span>Catalog</div>
+            <div class="sync-step" data-stage="database"><span>2</span>Database</div>
+            <div class="sync-step" data-stage="media"><span>3</span>CDN / HLS</div>
+            <div class="sync-step" data-stage="done"><span>4</span>Ready</div>
+          </div>
+
+          <!-- Smooth Shimmer Progress Bar + Live Speed -->
+          <div class="sync-progress-box mt-sm">
+            <div class="sync-progress-head">
+              <div>
+                <strong id="sync-mode-title" class="small">Ready to sync</strong>
+                <div id="sync-current-item" class="muted small">Choose a sync mode below or rely on scheduled auto-sync.</div>
+              </div>
+              <div class="sync-pct-badge">
+                <strong id="sync-pct-label">0%</strong>
+                <span id="sync-speed-label" class="muted small">0 B/s</span>
+              </div>
+            </div>
+            <div class="progress-track sync-track-lg">
+              <div id="sync-progress-fill" class="progress-fill sync-fill-animated"></div>
+            </div>
+            <div class="sync-progress-foot">
+              <span id="sync-counters-label" class="small muted">0 / 0 items • 0 new • 0 cached</span>
+              <span id="sync-summary-label" class="small muted">--</span>
+            </div>
+          </div>
+
+          <!-- Live Stats Strip -->
           <div class="grid-4 mt-sm">
-            <div class="stat-box">
-              <span class="muted small">Local Offline Media</span>
+            <div class="stat-box sync-kpi">
+              <span class="muted small">Offline Storage</span>
               <strong id="sync-media-val">--</strong>
             </div>
-            <div class="stat-box">
-              <span class="muted small">Catalog Items</span>
+            <div class="stat-box sync-kpi">
+              <span class="muted small">Catalog Library</span>
               <strong id="sync-catalog-val">--</strong>
             </div>
-            <div class="stat-box">
+            <div class="stat-box sync-kpi">
+              <span class="muted small">Transferred Now</span>
+              <strong id="sync-transferred-val">0 B</strong>
+            </div>
+            <div class="stat-box sync-kpi">
               <span class="muted small">Offline Ad Queue</span>
               <strong id="sync-unsynced-val">--</strong>
             </div>
-            <div class="stat-box">
-              <span class="muted small">Current Sync Activity</span>
-              <strong id="sync-current-item" class="small">Idle</strong>
-            </div>
           </div>
 
-          <div class="row-actions mt-sm">
-            <button id="sync-images-btn" type="button" class="btn btn-primary btn-sm sync-btn" data-mode="images">Sync Posters &amp; Catalog Only</button>
-            <button id="sync-videos-btn" type="button" class="btn btn-secondary btn-sm sync-btn" data-mode="videos">Sync Videos Only</button>
-            <button id="sync-full-btn" type="button" class="btn btn-secondary btn-sm sync-btn" data-mode="full">Sync Full Media &amp; Videos</button>
-            <button id="sync-ads-btn" type="button" class="btn btn-ghost btn-sm sync-btn" data-mode="ads">Sync Ads Now (niox:sync)</button>
+          <!-- 4 Action Mode Cards -->
+          <div class="sync-mode-grid mt-md">
+            <button id="sync-images-btn" type="button" class="sync-mode-card sync-btn" data-mode="images">
+              <div class="sync-mode-top">
+                <span class="sync-mode-badge sync-badge-blue">FAST</span>
+                <span class="muted small">8× Parallel</span>
+              </div>
+              <strong>Posters &amp; Catalog</strong>
+              <span class="muted small">Sync DB metadata, artwork &amp; thumbnails in seconds.</span>
+            </button>
+
+            <button id="sync-videos-btn" type="button" class="sync-mode-card sync-btn" data-mode="videos">
+              <div class="sync-mode-top">
+                <span class="sync-mode-badge sync-badge-purple">MEDIA</span>
+                <span class="muted small">6× HLS Streams</span>
+              </div>
+              <strong>Videos Only</strong>
+              <span class="muted small">Download new movies, shows &amp; HLS segments only.</span>
+            </button>
+
+            <button id="sync-full-btn" type="button" class="sync-mode-card sync-btn" data-mode="full">
+              <div class="sync-mode-top">
+                <span class="sync-mode-badge sync-badge-indigo">COMPLETE</span>
+                <span class="muted small">Catalog + Video</span>
+              </div>
+              <strong>Full Cloud Sync</strong>
+              <span class="muted small">Sync everything and skip already-cached files.</span>
+            </button>
+
+            <button id="sync-ads-btn" type="button" class="sync-mode-card sync-btn" data-mode="ads">
+              <div class="sync-mode-top">
+                <span class="sync-mode-badge sync-badge-green">TELEMETRY</span>
+                <span class="muted small">2-Way Flush</span>
+              </div>
+              <strong>Sync Ads &amp; Logs</strong>
+              <span class="muted small">Push offline ad logs &amp; pull latest campaigns.</span>
+            </button>
           </div>
 
-          <div class="progress-track">
-            <div id="sync-progress-fill" class="progress-fill"></div>
+          <!-- Collapsible Live Technical Console -->
+          <div class="sync-console-bar mt-sm">
+            <button id="sync-toggle-log-btn" type="button" class="btn btn-ghost btn-sm">Show Live Sync Console</button>
+            <span class="muted small">Real-time worker stream</span>
           </div>
-          <div class="row-actions" style="justify-content: space-between;">
-            <span id="sync-pct-label" class="small muted">0%</span>
-            <span id="sync-summary-label" class="small muted">--</span>
-          </div>
-          <pre id="sync-log-viewer" class="log-box mt-sm" style="max-height: 200px;">No cloud sync logs yet.</pre>
+          <pre id="sync-log-viewer" class="log-box mt-sm hidden" style="max-height: 210px;">No cloud sync logs yet.</pre>
         </div>
 
+        <!-- Auto-Sync Schedule & Telemetry Cards -->
         <div class="grid-2 mt-md">
           <form id="autosync-form" class="card stack-sm">
             <div class="card-header">
               <div>
-                <h2>Auto-Sync Cron &amp; Internet Catch-Up</h2>
-                <p class="muted small">Runs automatically in background via <code>/etc/cron.d/nioxon-auto-sync</code> whenever USB Wi-Fi has internet.</p>
+                <h2>Auto-Sync Cron Schedule</h2>
+                <p id="autosync-summary-text" class="muted small">Configure hands-free 24h OTT &amp; frequent Ads sync.</p>
               </div>
-              <span id="autosync-net-pill" class="pill pill-neutral">Checking...</span>
             </div>
 
             <div class="stat-box">

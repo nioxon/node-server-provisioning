@@ -90,6 +90,9 @@ SOURCE_URL_RE = re.compile(r"^(https?://|/|~)[a-zA-Z0-9._/~:-]{1,250}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\r")
 RSYNC_PROG_RE = re.compile(r"(\d[\d,]*)\s+(\d{1,3})%\s+(\S+/s)")
 SYNC_ITEM_RE = re.compile(r"^\[(\d+)/(\d+)\s+(\d{1,3})%\]\s*(.+)$")
+SYNC_DETAIL_RE = re.compile(
+    r"speed=([^|]+?)\s*\|\s*dl=(\d+)\s*\(([^)]+)\)\s*\|\s*cached=(\d+)\s*\|\s*fail=(\d+)"
+)
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -140,8 +143,17 @@ clone_state = {
 sync_state = {
     "running": False,
     "mode": "",
+    "phase": "idle",
     "percent": 0,
     "current_item": "Idle",
+    "speed": "0 B/s",
+    "downloaded_count": 0,
+    "downloaded_bytes": "0 B",
+    "cached_count": 0,
+    "failed_count": 0,
+    "done_items": 0,
+    "total_items": 0,
+    "pid": None,
     "summary": "",
     "started_at": None,
     "finished_at": None,
@@ -1445,17 +1457,21 @@ def start_cloud_sync_job(mode: str) -> tuple:
 
     artisan = str(OTT_API_DIR / "artisan")
     if mode == "images":
-        artisan_args = ["ott:sync-cloud", "--images-only"]
-        label = "Posters & Catalog Sync (--images-only)"
+        artisan_args = ["ott:sync-cloud", "--images-only", "--concurrency=8"]
+        label = "Posters & Catalog Sync"
+        initial_phase = "catalog"
     elif mode == "videos":
-        artisan_args = ["ott:sync-cloud", "--videos-only"]
-        label = "Videos & HLS Only Sync (--videos-only)"
+        artisan_args = ["ott:sync-cloud", "--videos-only", "--concurrency=6"]
+        label = "Videos & HLS Only Sync"
+        initial_phase = "catalog"
     elif mode == "full":
-        artisan_args = ["ott:sync-cloud"]
-        label = "Full Cloud Media & Video Sync (ott:sync-cloud)"
+        artisan_args = ["ott:sync-cloud", "--concurrency=6"]
+        label = "Full Cloud Media & Video Sync"
+        initial_phase = "catalog"
     elif mode == "ads":
         artisan_args = ["niox:sync"]
-        label = "Ads & Device Sync (niox:sync)"
+        label = "Ads & Telemetry Sync"
+        initial_phase = "ads"
     else:
         return False, "Unsupported sync mode."
 
@@ -1467,8 +1483,17 @@ def start_cloud_sync_job(mode: str) -> tuple:
         sync_state.update({
             "running": True,
             "mode": label,
-            "percent": 0,
-            "current_item": "Starting...",
+            "phase": initial_phase,
+            "percent": 3,
+            "current_item": "Connecting to Cloud Server...",
+            "speed": "0 B/s",
+            "downloaded_count": 0,
+            "downloaded_bytes": "0 B",
+            "cached_count": 0,
+            "failed_count": 0,
+            "done_items": 0,
+            "total_items": 0,
+            "pid": None,
             "summary": "",
             "started_at": time.time(),
             "finished_at": None,
@@ -1478,8 +1503,8 @@ def start_cloud_sync_job(mode: str) -> tuple:
 
     def worker():
         rc = 1
+        proc = None
         try:
-            # Prefer www-data so downloaded media keeps web-writable permissions
             check_user = subprocess.run(["id", "www-data"], capture_output=True)
             if check_user.returncode == 0 and os.geteuid() == 0:
                 cmd = ["sudo", "-u", "www-data", "php", artisan] + artisan_args
@@ -1487,6 +1512,9 @@ def start_cloud_sync_job(mode: str) -> tuple:
                 cmd = ["php", artisan] + artisan_args
 
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            with state_lock:
+                sync_state["pid"] = proc.pid
+
             while True:
                 line = proc.stdout.readline() if proc.stdout else ""
                 if line == "" and proc.poll() is not None:
@@ -1497,17 +1525,45 @@ def start_cloud_sync_job(mode: str) -> tuple:
                 if not cleaned:
                     continue
                 m = SYNC_ITEM_RE.match(cleaned)
+                dm = SYNC_DETAIL_RE.search(cleaned)
                 with state_lock:
                     if m:
-                        sync_state["percent"] = min(100, int(m.group(3)))
+                        done_i = int(m.group(1))
+                        tot_i = int(m.group(2))
+                        pct_i = min(99, max(5, int(m.group(3))))
+                        msg_part = m.group(4).split("|")[0].strip()
+                        sync_state["done_items"] = done_i
+                        sync_state["total_items"] = tot_i
+                        sync_state["percent"] = pct_i
+                        sync_state["current_item"] = msg_part
+                        if msg_part.startswith("HLS:"):
+                            sync_state["phase"] = "hls"
+                        elif sync_state["phase"] in ("catalog", "database"):
+                            sync_state["phase"] = "media"
+                    elif "Updating local database tables" in cleaned or cleaned.startswith("Updating table:"):
+                        sync_state["phase"] = "database"
+                        sync_state["percent"] = max(sync_state["percent"], 8)
+                        sync_state["current_item"] = cleaned
+                    elif cleaned.startswith("Found ") or "parallel streams" in cleaned:
+                        sync_state["phase"] = "hls" if "HLS" in cleaned else "media"
+                        sync_state["percent"] = max(sync_state["percent"], 12)
                         sync_state["current_item"] = cleaned
                     elif cleaned.startswith("Sync Summary"):
                         sync_state["summary"] = cleaned
+                        sync_state["phase"] = "done"
                         sync_state["percent"] = 100
-                    elif cleaned.startswith("Found ") or cleaned.startswith("Updating table:"):
-                        sync_state["current_item"] = cleaned
-                    buf = sync_state["log"]
-                    sync_state["log"] = (buf + "\n" + cleaned)[-16000:]
+
+                    if dm:
+                        sync_state["speed"] = dm.group(1).strip()
+                        sync_state["downloaded_count"] = int(dm.group(2))
+                        sync_state["downloaded_bytes"] = dm.group(3).strip()
+                        sync_state["cached_count"] = int(dm.group(4))
+                        sync_state["failed_count"] = int(dm.group(5))
+
+                    # Avoid flooding log tail with intermediate tick lines
+                    if not m or "|" not in cleaned or "FAILED" in cleaned or sync_state["done_items"] == sync_state["total_items"]:
+                        buf = sync_state["log"]
+                        sync_state["log"] = (buf + "\n" + cleaned)[-16000:]
             rc = proc.wait()
         except Exception as exc:
             with state_lock:
@@ -1515,15 +1571,33 @@ def start_cloud_sync_job(mode: str) -> tuple:
         finally:
             with state_lock:
                 sync_state["running"] = False
+                sync_state["pid"] = None
                 sync_state["finished_at"] = time.time()
                 sync_state["exit_code"] = rc
                 if rc == 0:
                     sync_state["percent"] = 100
+                    sync_state["phase"] = "done"
                     if not sync_state["summary"]:
                         sync_state["current_item"] = "Completed"
+                else:
+                    sync_state["phase"] = "error"
 
     threading.Thread(target=worker, daemon=True).start()
     return True, f"Started {label}"
+
+
+def stop_cloud_sync_job() -> tuple:
+    with state_lock:
+        if not sync_state["running"] or not sync_state.get("pid"):
+            return False, "No cloud sync job is currently running."
+        pid = int(sync_state["pid"])
+    try:
+        os.kill(pid, signal.SIGTERM)
+        with state_lock:
+            sync_state["log"] = (sync_state["log"] + "\n⏹ Sync stopped by operator.")[-16000:]
+        return True, "Stopping cloud sync job..."
+    except OSError as exc:
+        return False, f"Failed to stop sync: {exc}"
 
 
 # ---------------- Auto-Sync Cron & Data-Safe Queue Helpers ----------------
@@ -2248,6 +2322,14 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             self.send_json(202, {"ok": True, "message": msg})
             return
 
+        if path == "/api/sync/stop":
+            ok, msg = stop_cloud_sync_job()
+            if not ok:
+                self.send_json(409, {"error": msg})
+                return
+            self.send_json(200, {"ok": True, "message": msg})
+            return
+
         if path == "/api/sync/autosync":
             payload, err = self.read_json_body()
             if err:
@@ -2301,6 +2383,14 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(409, {"error": msg})
                 return
             self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/sync/stop":
+            ok, msg = stop_cloud_sync_job()
+            if not ok:
+                self.send_json(409, {"error": msg})
+                return
+            self.send_json(200, {"ok": True, "message": msg})
             return
 
         if path == "/api/sync/autosync":
@@ -2414,6 +2504,14 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(code, {"error": msg})
                 return
             self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/sync/stop":
+            ok, msg = stop_cloud_sync_job()
+            if not ok:
+                self.send_json(409, {"error": msg})
+                return
+            self.send_json(200, {"ok": True, "message": msg})
             return
 
         if path == "/api/sync/autosync":
