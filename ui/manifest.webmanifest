@@ -1,0 +1,25 @@
+{
+  "name": "NIOXON Edge Server Provisioner",
+  "short_name": "Nioxon Edge",
+  "description": "In-bus edge server setup, cloud catalog/video/ads auto-sync, Wi-Fi Netplan manager, LAN cloner, and QR standee generator.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#070a12",
+  "theme_color": "#0b1020",
+  "icons": [
+    {
+      "src": "/assets/pwa-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/pwa-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

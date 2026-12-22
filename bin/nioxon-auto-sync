@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+NIOXON Edge Server Automatic Offline-First Cloud & Ads Sync Runner.
+
+Designed to be invoked by /etc/cron.d/nioxon-auto-sync:
+  - --type=ads       : Runs `php artisan niox:sync` (flushes offline ad_logs + pulls ads)
+  - --type=ott       : Runs `php artisan ott:sync-cloud` (full / --images-only / --videos-only)
+  - --type=watchdog  : Checks internet every minute; if internet is back after offline period
+                       or a scheduled 24h/12h/6h OTT sync is overdue, runs catch-up sync
+                       immediately so zero ad logs or catalog updates are ever missed.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BASE_DIR = Path(os.environ.get("NIOXON_BASE_DIR", Path(__file__).resolve().parent.parent)).resolve()
+CONFIG_DIR = BASE_DIR / "config"
+AUTO_SYNC_CFG = CONFIG_DIR / "auto_sync.json"
+AUTO_SYNC_STATE = CONFIG_DIR / "auto_sync_state.json"
+AUTO_SYNC_LOG = CONFIG_DIR / "auto_sync.log"
+API_DIR = Path("/var/www/nioxplay/api")
+LOCK_DIR = Path("/var/lock")
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_json(path: Path, default: dict) -> dict:
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return dict(default)
+
+
+def save_json(path: Path, data: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def append_log(message: str) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    line = f"[{now_iso()}] {message}"
+    lines = []
+    if AUTO_SYNC_LOG.is_file():
+        try:
+            lines = AUTO_SYNC_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+    lines.append(line)
+    AUTO_SYNC_LOG.write_text("\n".join(lines[-400:]) + "\n", encoding="utf-8")
+
+
+def default_config() -> dict:
+    return {
+        "ads_enabled": True,
+        "ads_interval": "5m",      # 1m | 5m | 15m | 1h
+        "ott_enabled": True,
+        "ott_interval": "24h",     # 24h | 12h | 6h
+        "ott_hour": 2,             # 0-23 daily trigger hour for 24h mode
+        "ott_mode": "full",        # full | images | videos | videos_first
+        "catch_up_on_reconnect": True,
+    }
+
+
+def interval_to_seconds(code: str, fallback: int) -> int:
+    mapping = {
+        "1m": 60,
+        "2m": 120,
+        "5m": 300,
+        "15m": 900,
+        "30m": 1800,
+        "1h": 3600,
+        "6h": 21600,
+        "12h": 43200,
+        "24h": 86400,
+    }
+    return mapping.get(str(code), fallback)
+
+
+def read_cloud_probe_urls() -> list:
+    urls = []
+    env_file = API_DIR / ".env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if s.startswith(("CLOUD_SERVER_URL=", "NIOXADS_API_URL=", "OTT_CLOUD_URL=")):
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val.startswith(("http://", "https://")):
+                        urls.append(val.rstrip("/"))
+        except OSError:
+            pass
+    urls.extend(["https://1.1.1.1", "https://8.8.8.8"])
+    # Deduplicate preserving order
+    seen = set()
+    unique = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            unique.append(u)
+    return unique
+
+
+def is_internet_online() -> tuple:
+    for url in read_cloud_probe_urls():
+        try:
+            res = subprocess.run(
+                ["curl", "-fsS", "-k", "--connect-timeout", "4", "--max-time", "6", "-o", "/dev/null", url],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                return True, url
+        except Exception:
+            continue
+    return False, ""
+
+
+def run_artisan(artisan_args: list, timeout_sec: int) -> tuple:
+    artisan = API_DIR / "artisan"
+    if not artisan.is_file():
+        return 1, f"Missing {artisan}"
+
+    has_www_data = subprocess.run(["id", "www-data"], capture_output=True).returncode == 0
+    if has_www_data and os.geteuid() == 0:
+        cmd = ["sudo", "-u", "www-data", "php", str(artisan)] + artisan_args
+    else:
+        cmd = ["php", str(artisan)] + artisan_args
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+        output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return proc.returncode, output.strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"Command timed out after {timeout_sec}s"
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def acquire_lock(lock_name: str):
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = LOCK_DIR / lock_name
+    fp = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fp.write(str(os.getpid()))
+        fp.flush()
+        return fp
+    except BlockingIOError:
+        fp.close()
+        return None
+
+
+def run_ads_sync(cfg: dict) -> int:
+    if not cfg.get("ads_enabled", True):
+        return 0
+    lock = acquire_lock("nioxon-auto-sync-ads.lock")
+    if not lock:
+        return 0
+
+    try:
+        state = load_json(AUTO_SYNC_STATE, {})
+        online, endpoint = is_internet_online()
+        state["online"] = online
+        if not online:
+            state["last_ads_status"] = "offline_deferred"
+            state["last_message"] = "Offline — pending ad logs safely kept in local DB until internet returns."
+            save_json(AUTO_SYNC_STATE, state)
+            return 0
+
+        state["last_online_at"] = now_iso()
+        rc, out = run_artisan(["niox:sync"], timeout_sec=180)
+        state["last_ads_sync_at"] = now_iso()
+        state["last_ads_sync_epoch"] = int(time.time())
+        if rc == 0:
+            state["last_ads_status"] = "ok"
+            state["last_message"] = f"Ads & telemetry synced via {endpoint}."
+            append_log(f"✔ Ads Auto-Sync OK ({endpoint})")
+        else:
+            state["last_ads_status"] = f"failed_{rc}"
+            state["last_message"] = f"Ads sync exited {rc}: {out[-240:]}"
+            append_log(f"❌ Ads Auto-Sync Failed (rc={rc}): {out[-240:]}")
+        save_json(AUTO_SYNC_STATE, state)
+        return rc
+    finally:
+        lock.close()
+
+
+def run_ott_sync(cfg: dict) -> int:
+    if not cfg.get("ott_enabled", True):
+        return 0
+    lock = acquire_lock("nioxon-auto-sync-ott.lock")
+    if not lock:
+        return 0
+
+    try:
+        state = load_json(AUTO_SYNC_STATE, {})
+        online, endpoint = is_internet_online()
+        state["online"] = online
+        if not online:
+            state["last_ott_status"] = "offline_deferred"
+            state["last_message"] = "Offline — scheduled OTT sync deferred until internet reconnects."
+            save_json(AUTO_SYNC_STATE, state)
+            append_log("⏸ OTT Auto-Sync skipped (offline) — will auto-run when internet returns.")
+            return 0
+
+        mode = cfg.get("ott_mode", "full")
+        args = ["ott:sync-cloud"]
+        if mode == "images":
+            args.append("--images-only")
+        elif mode == "videos":
+            args.append("--videos-only")
+        elif mode == "videos_first":
+            args.append("--videos-first")
+
+        state["last_online_at"] = now_iso()
+        state["last_ott_status"] = "running"
+        save_json(AUTO_SYNC_STATE, state)
+        append_log(f"▶ Starting OTT Auto-Sync ({' '.join(args)})...")
+
+        rc, out = run_artisan(args, timeout_sec=7200)
+        state = load_json(AUTO_SYNC_STATE, {})
+        state["online"] = True
+        state["last_ott_sync_at"] = now_iso()
+        state["last_ott_sync_epoch"] = int(time.time())
+        if rc == 0:
+            summary_line = ""
+            for ln in out.splitlines():
+                if ln.strip().startswith("Sync Summary"):
+                    summary_line = ln.strip()
+            state["last_ott_status"] = "ok"
+            state["last_message"] = summary_line or f"OTT Auto-Sync ({mode}) completed."
+            append_log(f"✔ OTT Auto-Sync OK: {state['last_message']}")
+        else:
+            state["last_ott_status"] = f"failed_{rc}"
+            state["last_message"] = f"OTT Auto-Sync failed (rc={rc}): {out[-240:]}"
+            append_log(f"❌ OTT Auto-Sync Failed (rc={rc}): {out[-240:]}")
+        save_json(AUTO_SYNC_STATE, state)
+        return rc
+    finally:
+        lock.close()
+
+
+def run_watchdog(cfg: dict) -> int:
+    state = load_json(AUTO_SYNC_STATE, {})
+    was_online = bool(state.get("online", False))
+    online, endpoint = is_internet_online()
+    now_ep = int(time.time())
+
+    state["online"] = online
+    state["last_checked_at"] = now_iso()
+    if not online:
+        if was_online:
+            append_log("📡 Internet disconnected — queuing ad logs locally until Wi-Fi returns.")
+        save_json(AUTO_SYNC_STATE, state)
+        return 0
+
+    state["last_online_at"] = now_iso()
+    just_reconnected = not was_online
+    if just_reconnected:
+        append_log(f"🌐 Internet detected ({endpoint}) — checking pending Ads & OTT catch-up sync...")
+    save_json(AUTO_SYNC_STATE, state)
+
+    ads_gap = now_ep - int(state.get("last_ads_sync_epoch") or 0)
+    ads_due = ads_gap >= interval_to_seconds(cfg.get("ads_interval", "5m"), 300)
+    if cfg.get("ads_enabled", True) and (just_reconnected or ads_due):
+        run_ads_sync(cfg)
+
+    ott_gap = now_ep - int(state.get("last_ott_sync_epoch") or 0)
+    ott_due = ott_gap >= interval_to_seconds(cfg.get("ott_interval", "24h"), 86400)
+    if cfg.get("ott_enabled", True) and cfg.get("catch_up_on_reconnect", True) and ott_due:
+        run_ott_sync(cfg)
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="NIOXON Auto-Sync Cron Runner")
+    parser.add_argument("--type", choices=["ads", "ott", "watchdog"], required=True)
+    args = parser.parse_args()
+
+    cfg = load_json(AUTO_SYNC_CFG, default_config())
+    if args.type == "ads":
+        return run_ads_sync(cfg)
+    if args.type == "ott":
+        return run_ott_sync(cfg)
+    return run_watchdog(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

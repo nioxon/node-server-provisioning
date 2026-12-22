@@ -61,23 +61,29 @@
       pollTimer = null;
     }
     hide($('main-view'));
+    hide($('mobile-bottom-nav'));
+    hide($('more-drawer-backdrop'));
     show($('login-view'));
   }
 
   function switchToMain() {
     hide($('login-view'));
     show($('main-view'));
+    show($('mobile-bottom-nav'));
+    openTab('setup');
     loadInitialData();
     loadClonePeers();
     refreshCloneStatus();
     loadWifiManager(false);
-    refreshSyncStatus();
+    if (window.NioxSyncPanel) {
+      window.NioxSyncPanel.init({ apiGet, apiPost, showToast, clearToast, show, hide });
+    }
     loadQrPosterConfig();
     if (!pollTimer) {
       pollTimer = setInterval(() => {
         refreshStatus();
         refreshCloneStatus();
-        refreshSyncStatus();
+        if (window.NioxSyncPanel) window.NioxSyncPanel.refresh();
       }, 2500);
     }
   }
@@ -529,8 +535,23 @@
     }
   }
 
+  function closeMoreDrawer() {
+    hide($('more-drawer-backdrop'));
+  }
+
   function openTab(tabName) {
+    closeMoreDrawer();
     document.querySelectorAll('.tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tabName);
+    });
+    const moreTabs = ['setup', 'installer', 'cloner', 'guide'];
+    document.querySelectorAll('.bottom-nav-btn[data-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tabName);
+    });
+    if ($('mobile-more-btn')) {
+      $('mobile-more-btn').classList.toggle('active', moreTabs.includes(tabName));
+    }
+    document.querySelectorAll('.more-tile[data-tab]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tabName);
     });
     document.querySelectorAll('.tab-panel').forEach((panel) => {
@@ -538,6 +559,8 @@
     });
     if (tabName === 'qr') {
       renderQrPosterPreview();
+    } else if (tabName === 'sync' && window.NioxSyncPanel) {
+      window.NioxSyncPanel.refresh();
     }
   }
 
@@ -580,6 +603,47 @@
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => openTab(btn.dataset.tab));
   });
+
+  document.querySelectorAll('.bottom-nav-btn[data-tab], .more-tile[data-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => openTab(btn.dataset.tab));
+  });
+
+  if ($('mobile-more-btn')) {
+    $('mobile-more-btn').addEventListener('click', () => show($('more-drawer-backdrop')));
+  }
+  if ($('more-drawer-close')) {
+    $('more-drawer-close').addEventListener('click', closeMoreDrawer);
+  }
+  if ($('more-drawer-backdrop')) {
+    $('more-drawer-backdrop').addEventListener('click', (e) => {
+      if (e.target === $('more-drawer-backdrop')) closeMoreDrawer();
+    });
+  }
+
+  // PWA Service Worker & Install Prompt
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  let deferredInstallPrompt = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if ($('install-pwa-top-btn')) show($('install-pwa-top-btn'));
+  });
+  async function triggerPwaInstall() {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice.catch(() => {});
+      deferredInstallPrompt = null;
+      if ($('install-pwa-top-btn')) hide($('install-pwa-top-btn'));
+      closeMoreDrawer();
+    } else {
+      closeMoreDrawer();
+      showToast('In browser menu tap "Add to Home screen" / "Install app" to install Nioxon Edge PWA.');
+    }
+  }
+  if ($('install-pwa-top-btn')) $('install-pwa-top-btn').addEventListener('click', triggerPwaInstall);
+  if ($('install-pwa-btn')) $('install-pwa-btn').addEventListener('click', triggerPwaInstall);
 
   $('refresh-net-btn').addEventListener('click', () => loadNetwork(false));
   $('scan-wifi-btn').addEventListener('click', () => loadNetwork(true));
@@ -855,61 +919,7 @@
     }
   });
 
-  // ---------------- Cloud Media & Catalog Sync ----------------
-  async function refreshSyncStatus() {
-    if (!csrfToken) return;
-    try {
-      const data = await apiGet('/api/sync/status');
-      const s = data.sync || {};
-      const m = data.master || {};
-
-      $('sync-media-val').textContent = m.media_human || '0 B';
-      const c = m.catalog_counts || {};
-      $('sync-catalog-val').textContent =
-        `M:${c.movies ?? 0} • S:${c.series ?? 0} • E:${c.episodes ?? 0} • Sl:${c.sliders ?? 0}`;
-
-      const pct = Number(s.percent || 0);
-      $('sync-progress-fill').style.width = `${pct}%`;
-      $('sync-pct-label').textContent = `${pct}%`;
-      $('sync-current-item').textContent = s.current_item || 'Idle';
-      $('sync-summary-label').textContent = s.summary || (s.mode || '--');
-      $('sync-log-viewer').textContent = s.log || 'No cloud sync logs yet.';
-
-      document.querySelectorAll('.sync-btn').forEach((btn) => {
-        btn.disabled = Boolean(s.running);
-      });
-
-      const pill = $('sync-status-pill');
-      if (s.running) {
-        pill.className = 'pill pill-running';
-        pill.textContent = `Syncing ${pct}%`;
-      } else if (s.exit_code === 0) {
-        pill.className = 'pill pill-ok';
-        pill.textContent = 'Completed';
-      } else if (s.exit_code !== null && s.exit_code !== undefined) {
-        pill.className = 'pill pill-fail';
-        pill.textContent = `Failed (${s.exit_code})`;
-      } else {
-        pill.className = 'pill pill-neutral';
-        pill.textContent = 'Idle';
-      }
-    } catch {
-      // Handled by apiGet
-    }
-  }
-
-  document.querySelectorAll('.sync-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      clearToast();
-      try {
-        const res = await apiPost('/api/sync/start', { mode: btn.dataset.mode });
-        showToast(res.message || 'Cloud sync started.');
-        await refreshSyncStatus();
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
+  // Offline-safe Cloud Sync, Videos-Only & Auto-Sync Cron handled in /sync-panel.js
 
   // ---------------- Offline ISO-18004 QR Encoder (V1-V12, ECC H/M) ----------------
   const qrEngine = (() => {

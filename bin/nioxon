@@ -651,8 +651,10 @@ deploy() {
   bash "$PROVISION_DIR/14-niox-play.sh"
 
   echo -e "\n▶ Step 3: Reloading services..."
+  chmod +x "$BASE_DIR/bin/nioxon-auto-sync" 2>/dev/null || true
   systemctl reload nginx 2>/dev/null || true
   supervisorctl restart ott-api-worker:* 2>/dev/null || true
+  systemctl restart nioxon-ui.service 2>/dev/null || true
 
   green "\n✔ Production deployment complete!"
 }

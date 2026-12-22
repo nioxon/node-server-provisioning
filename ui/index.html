@@ -2,8 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1020">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Nioxon Edge">
   <title>NIOXON Edge Server Setup &amp; Control</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" href="/assets/pwa-icon-192.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -11,9 +18,14 @@
     <!-- Login View -->
     <section id="login-view" class="login-wrapper">
       <div class="card login-card">
-        <div class="badge">IN-BUS EDGE PROVISIONER</div>
+        <div class="brand mb-sm">
+          <img src="/assets/pwa-icon-192.png" alt="Nioxon Edge Server" class="brand-pwa-icon">
+          <div>
+            <div class="badge">IN-BUS EDGE PROVISIONER</div>
+          </div>
+        </div>
         <h1>NIOXON Control UI</h1>
-        <p class="muted">Enter your Setup PIN to configure EAP225 LAN, USB Wi-Fi, LAN cloning, and provisioning.</p>
+        <p class="muted">Enter your Setup PIN to configure EAP225 LAN, Cloud Auto-Sync, USB Wi-Fi, LAN cloning, and QR posters.</p>
         <form id="login-form" class="stack-md">
           <label class="field">
             <span>Setup PIN</span>
@@ -25,30 +37,34 @@
       </div>
     </section>
 
-    <!-- Main Authenticated View -->
-    <div id="main-view" class="hidden">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-dot"></span>
-          <div>
-            <strong>NIOXON Edge Box</strong>
-            <span id="header-domain" class="muted small">nioxplay.lan</span>
+    <!-- Main Authenticated View (Fixed App Shell) -->
+    <div id="main-view" class="hidden app-main-shell">
+      <header class="topbar fixed-topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <img src="/assets/pwa-icon-192.png" alt="Nioxon Edge" class="brand-pwa-icon">
+            <div>
+              <strong>NIOXON Edge Box</strong>
+              <span id="header-domain" class="muted small">nioxplay.lan</span>
+            </div>
           </div>
-        </div>
-        <div class="topbar-actions">
-          <span id="job-pill" class="pill pill-neutral">Idle</span>
-          <button id="logout-btn" type="button" class="btn btn-ghost btn-sm">Lock / Logout</button>
+          <div class="topbar-actions">
+            <button id="install-pwa-top-btn" type="button" class="btn btn-secondary btn-sm hidden">Install App</button>
+            <span id="job-pill" class="pill pill-neutral">Idle</span>
+            <button id="logout-btn" type="button" class="btn btn-ghost btn-sm">Lock</button>
+          </div>
         </div>
       </header>
 
       <nav class="tabs" aria-label="Primary sections">
-        <button type="button" class="tab active" data-tab="setup">1. Setup Wizard</button>
-        <button type="button" class="tab" data-tab="installer">2. Installer &amp; Logs</button>
-        <button type="button" class="tab" data-tab="dashboard">3. Status &amp; Tools</button>
-        <button type="button" class="tab" data-tab="guide">4. EAP225 Guide</button>
-        <button type="button" class="tab" data-tab="cloner">5. LAN Cloner</button>
-        <button type="button" class="tab" data-tab="wifi">6. Wi-Fi (Netplan)</button>
-        <button type="button" class="tab" data-tab="qr">7. Wi-Fi QR Poster</button>
+        <button type="button" class="tab active" data-tab="setup">Setup Wizard</button>
+        <button type="button" class="tab" data-tab="installer">Installer &amp; Logs</button>
+        <button type="button" class="tab" data-tab="dashboard">Status &amp; Tools</button>
+        <button type="button" class="tab" data-tab="sync">Cloud Sync</button>
+        <button type="button" class="tab" data-tab="wifi">Wi-Fi (Netplan)</button>
+        <button type="button" class="tab" data-tab="qr">Wi-Fi QR Poster</button>
+        <button type="button" class="tab" data-tab="cloner">LAN Cloner</button>
+        <button type="button" class="tab" data-tab="guide">EAP225 Guide</button>
       </nav>
 
       <div id="global-toast" class="alert hidden" role="status"></div>
@@ -237,17 +253,20 @@
           </div>
           <div id="services-grid" class="services-grid"></div>
         </div>
+      </section>
 
-        <div class="card mt-md">
+      <!-- Dedicated Tab: Cloud Sync & Offline-First Auto-Sync Cron -->
+      <section id="tab-sync" class="tab-panel hidden">
+        <div class="card">
           <div class="card-header">
             <div>
-              <h2>Cloud Catalog &amp; Media Sync (ott:sync-cloud)</h2>
-              <p class="muted small">Pull latest movies, shows, posters, and ads from cloud over USB Wi-Fi. Safe to re-run — skips already cached media files.</p>
+              <h2>Cloud Catalog, Video &amp; Ads Sync</h2>
+              <p class="muted small">Offline-safe sync engine: skips cached media, preserves all unsent local ad logs while offline, and flushes cleanly when internet returns.</p>
             </div>
             <span id="sync-status-pill" class="pill pill-neutral">Idle</span>
           </div>
 
-          <div class="grid-3 mt-sm">
+          <div class="grid-4 mt-sm">
             <div class="stat-box">
               <span class="muted small">Local Offline Media</span>
               <strong id="sync-media-val">--</strong>
@@ -255,6 +274,10 @@
             <div class="stat-box">
               <span class="muted small">Catalog Items</span>
               <strong id="sync-catalog-val">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Offline Ad Queue</span>
+              <strong id="sync-unsynced-val">--</strong>
             </div>
             <div class="stat-box">
               <span class="muted small">Current Sync Activity</span>
@@ -266,7 +289,7 @@
             <button id="sync-images-btn" type="button" class="btn btn-primary btn-sm sync-btn" data-mode="images">Sync Posters &amp; Catalog Only</button>
             <button id="sync-videos-btn" type="button" class="btn btn-secondary btn-sm sync-btn" data-mode="videos">Sync Videos Only</button>
             <button id="sync-full-btn" type="button" class="btn btn-secondary btn-sm sync-btn" data-mode="full">Sync Full Media &amp; Videos</button>
-            <button id="sync-ads-btn" type="button" class="btn btn-ghost btn-sm sync-btn" data-mode="ads">Sync Ads (niox:sync)</button>
+            <button id="sync-ads-btn" type="button" class="btn btn-ghost btn-sm sync-btn" data-mode="ads">Sync Ads Now (niox:sync)</button>
           </div>
 
           <div class="progress-track">
@@ -276,7 +299,98 @@
             <span id="sync-pct-label" class="small muted">0%</span>
             <span id="sync-summary-label" class="small muted">--</span>
           </div>
-          <pre id="sync-log-viewer" class="log-box mt-sm" style="max-height: 220px;">No cloud sync logs yet.</pre>
+          <pre id="sync-log-viewer" class="log-box mt-sm" style="max-height: 200px;">No cloud sync logs yet.</pre>
+        </div>
+
+        <div class="grid-2 mt-md">
+          <form id="autosync-form" class="card stack-sm">
+            <div class="card-header">
+              <div>
+                <h2>Auto-Sync Cron &amp; Internet Catch-Up</h2>
+                <p class="muted small">Runs automatically in background via <code>/etc/cron.d/nioxon-auto-sync</code> whenever USB Wi-Fi has internet.</p>
+              </div>
+              <span id="autosync-net-pill" class="pill pill-neutral">Checking...</span>
+            </div>
+
+            <div class="stat-box">
+              <label class="checkbox-row">
+                <input id="as-ads-enabled" type="checkbox" checked>
+                <span><strong>Enable Ads &amp; Telemetry Auto-Sync (<code>niox:sync</code>)</strong></span>
+              </label>
+              <label class="field mt-sm">
+                <span>Ads Sync Frequency</span>
+                <select id="as-ads-interval">
+                  <option value="1m">Every 1 Minute</option>
+                  <option value="2m">Every 2 Minutes</option>
+                  <option value="5m" selected>Every 5 Minutes (Recommended)</option>
+                  <option value="15m">Every 15 Minutes</option>
+                  <option value="30m">Every 30 Minutes</option>
+                  <option value="1h">Every 1 Hour</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="stat-box">
+              <label class="checkbox-row">
+                <input id="as-ott-enabled" type="checkbox" checked>
+                <span><strong>Enable OTT Content Auto-Sync (<code>ott:sync-cloud</code>)</strong></span>
+              </label>
+              <div class="row-2 mt-sm">
+                <label class="field">
+                  <span>OTT Schedule Interval</span>
+                  <select id="as-ott-interval">
+                    <option value="24h" selected>Every 24 Hours (Daily)</option>
+                    <option value="12h">Every 12 Hours</option>
+                    <option value="6h">Every 6 Hours</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Daily Run Hour (0–23)</span>
+                  <input id="as-ott-hour" type="number" min="0" max="23" value="2">
+                </label>
+              </div>
+              <label class="field mt-sm">
+                <span>Scheduled OTT Sync Mode</span>
+                <select id="as-ott-mode">
+                  <option value="full">Full Catalog + Media &amp; Videos</option>
+                  <option value="videos">Videos &amp; HLS Only (--videos-only)</option>
+                  <option value="images">Posters &amp; Catalog Only (--images-only)</option>
+                  <option value="videos_first">Videos First, Then Posters (--videos-first)</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="as-catch-up" type="checkbox" checked>
+              <span><strong>Catch up immediately when internet reconnects</strong> (checks every minute; if bus was offline during 24h window, syncs queued ad logs &amp; overdue OTT content right away — zero data loss)</span>
+            </label>
+
+            <div class="wizard-footer">
+              <button id="as-save-btn" type="submit" class="btn btn-primary">Save Auto-Sync Cron</button>
+            </div>
+          </form>
+
+          <div class="card stack-sm">
+            <h2>Auto-Sync Cron Telemetry &amp; Logs</h2>
+            <div class="row-2">
+              <div class="stat-box">
+                <span class="muted small">Last Ads Auto-Sync</span>
+                <strong id="autosync-last-ads" class="small">Not run yet</strong>
+              </div>
+              <div class="stat-box">
+                <span class="muted small">Last OTT Auto-Sync</span>
+                <strong id="autosync-last-ott" class="small">Not run yet</strong>
+              </div>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Generated Cron Schedule (<code>/etc/cron.d/nioxon-auto-sync</code>)</span>
+              <pre id="autosync-cron-preview" class="log-box" style="max-height: 115px;">--</pre>
+            </div>
+            <div class="stat-box">
+              <span class="muted small">Background Auto-Sync Log</span>
+              <pre id="autosync-log-viewer" class="log-box" style="max-height: 170px;">No auto-sync cron events yet.</pre>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -640,6 +754,71 @@
       </section>
     </div>
 
+    <!-- Fixed Mobile-App Bottom Footer Menu Bar -->
+    <nav id="mobile-bottom-nav" class="mobile-bottom-nav hidden" aria-label="App Navigation">
+      <button type="button" class="bottom-nav-btn" data-tab="dashboard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+        <span>Status</span>
+      </button>
+      <button type="button" class="bottom-nav-btn" data-tab="sync">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 1-15.3 6.36L3 16"/><path d="M3 12A9 9 0 0 1 18.3 5.64L21 8"/><path d="M21 3v5h-5"/><path d="M3 21v-5h5"/></svg>
+        <span>Cloud Sync</span>
+      </button>
+      <button type="button" class="bottom-nav-btn" data-tab="wifi">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+        <span>Wi-Fi</span>
+      </button>
+      <button type="button" class="bottom-nav-btn" data-tab="qr">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2"/></svg>
+        <span>QR Card</span>
+      </button>
+      <button type="button" class="bottom-nav-btn" id="mobile-more-btn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="12" cy="19" r="1.5"/></svg>
+        <span>More</span>
+      </button>
+    </nav>
+
+    <!-- More Options Mobile Action Sheet -->
+    <div id="more-drawer-backdrop" class="more-backdrop hidden">
+      <div id="more-drawer" class="more-sheet" role="dialog" aria-modal="true" aria-label="More Options">
+        <div class="more-sheet-handle"></div>
+        <div class="card-header">
+          <div>
+            <h3>All Server Modules &amp; Tools</h3>
+            <p class="muted small">Quick access to provisioning, LAN cloning, guide &amp; PWA app</p>
+          </div>
+          <button id="more-drawer-close" type="button" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+
+        <div class="more-grid">
+          <button type="button" class="more-tile" data-tab="setup">
+            <strong>Setup Wizard</strong>
+            <span class="muted small">EAP225 LAN, USB Wi-Fi, Git PAT</span>
+          </button>
+          <button type="button" class="more-tile" data-tab="installer">
+            <strong>Installer &amp; Logs</strong>
+            <span class="muted small">18-step provisioner &amp; rollback</span>
+          </button>
+          <button type="button" class="more-tile" data-tab="cloner">
+            <strong>LAN Fleet Cloner</strong>
+            <span class="muted small">Clone Master to secondary buses</span>
+          </button>
+          <button type="button" class="more-tile" data-tab="guide">
+            <strong>EAP225 Guide</strong>
+            <span class="muted small">Field wiring &amp; static IP checklist</span>
+          </button>
+        </div>
+
+        <div class="more-actions-strip">
+          <button type="button" class="btn btn-primary btn-sm action-btn" data-action="doctor">Run Doctor</button>
+          <button type="button" class="btn btn-secondary btn-sm action-btn" data-action="deploy">Deploy Update</button>
+          <button type="button" class="btn btn-ghost btn-sm action-btn" data-action="restart">Restart Stack</button>
+          <button type="button" class="btn btn-ghost btn-sm action-btn" data-action="backup">Backup DB</button>
+          <button id="install-pwa-btn" type="button" class="btn btn-secondary btn-sm">Install App (PWA)</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Custom In-Page Confirmation Modal (replaces native confirm()) -->
     <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="card modal-card">
@@ -653,6 +832,7 @@
     </div>
   <!-- Dedicated Print Output Container (hidden on screen, printed cleanly via @media print) -->
   <div id="qr-print-sheet" class="qr-print-sheet" aria-hidden="true"></div>
+  <script src="/sync-panel.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -96,10 +96,21 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/sync-panel.js": ("sync-panel.js", "application/javascript; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
     "/assets/logo-full.png": ("assets/logo-full.png", "image/png"),
     "/assets/logo-icon.png": ("assets/logo-icon.png", "image/png"),
+    "/assets/pwa-icon-192.png": ("assets/pwa-icon-192.png", "image/png"),
+    "/assets/pwa-icon-512.png": ("assets/pwa-icon-512.png", "image/png"),
+    "/assets/apple-touch-icon.png": ("assets/apple-touch-icon.png", "image/png"),
 }
 QR_POSTER_FILE = CONFIG_DIR / "qr_poster.json"
+AUTO_SYNC_FILE = CONFIG_DIR / "auto_sync.json"
+AUTO_SYNC_STATE_FILE = CONFIG_DIR / "auto_sync_state.json"
+AUTO_SYNC_LOG_FILE = CONFIG_DIR / "auto_sync.log"
+AUTO_SYNC_CRON_FILE = Path("/etc/cron.d/nioxon-auto-sync")
+AUTO_SYNC_BIN = BASE_DIR / "bin" / "nioxon-auto-sync"
 
 state_lock = threading.Lock()
 sessions = {}  # sid -> {"csrf": str, "expires": float}
@@ -1515,6 +1526,166 @@ def start_cloud_sync_job(mode: str) -> tuple:
     return True, f"Started {label}"
 
 
+# ---------------- Auto-Sync Cron & Data-Safe Queue Helpers ----------------
+ADS_CRON_EXPRS = {
+    "1m": "* * * * *",
+    "2m": "*/2 * * * *",
+    "5m": "*/5 * * * *",
+    "15m": "*/15 * * * *",
+    "30m": "*/30 * * * *",
+    "1h": "0 * * * *",
+}
+
+
+def default_auto_sync_config() -> dict:
+    return {
+        "ads_enabled": True,
+        "ads_interval": "5m",
+        "ott_enabled": True,
+        "ott_interval": "24h",
+        "ott_hour": 2,
+        "ott_mode": "full",
+        "catch_up_on_reconnect": True,
+    }
+
+
+def read_auto_sync_config() -> dict:
+    cfg = default_auto_sync_config()
+    if AUTO_SYNC_FILE.is_file():
+        try:
+            raw = json.loads(AUTO_SYNC_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except (OSError, json.JSONDecodeError):
+            pass
+    return cfg
+
+
+def get_unsynced_ad_logs_count() -> int:
+    db_pass_file = Path("/opt/nioxon/config/db.pass")
+    if not db_pass_file.is_file():
+        return 0
+    try:
+        db_pass = db_pass_file.read_text(encoding="utf-8").strip()
+        rc, out, _ = run_cmd(
+            ["mysql", "-unioxplay", f"-p{db_pass}", "-h", "127.0.0.1", "-N", "-B", "nioxplay", "-e", "SELECT COUNT(*) FROM ad_logs WHERE is_synced = 0;"],
+            timeout=4,
+        )
+        if rc == 0:
+            val = out.strip().splitlines()[-1].strip()
+            return int(val) if val.isdigit() else 0
+    except Exception:
+        pass
+    return 0
+
+
+def build_auto_sync_cron(cfg: dict) -> str:
+    lines = [
+        "# Managed by NIOXON Edge Setup UI — offline-safe Auto-Sync schedules",
+        "SHELL=/bin/bash",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        f"NIOXON_BASE_DIR={BASE_DIR}",
+        "",
+    ]
+    runner = f"/usr/bin/python3 {AUTO_SYNC_BIN}"
+    if cfg.get("ads_enabled"):
+        expr = ADS_CRON_EXPRS.get(cfg.get("ads_interval", "5m"), "*/5 * * * *")
+        lines.append(f"{expr} root {runner} --type=ads >/dev/null 2>&1")
+    if cfg.get("ott_enabled"):
+        hr = max(0, min(23, int(cfg.get("ott_hour", 2))))
+        interval = cfg.get("ott_interval", "24h")
+        if interval == "12h":
+            ott_expr = "0 */12 * * *"
+        elif interval == "6h":
+            ott_expr = "0 */6 * * *"
+        else:
+            ott_expr = f"0 {hr} * * *"
+        lines.append(f"{ott_expr} root {runner} --type=ott >/dev/null 2>&1")
+    if cfg.get("catch_up_on_reconnect") and (cfg.get("ads_enabled") or cfg.get("ott_enabled")):
+        lines.append(f"* * * * * root {runner} --type=watchdog >/dev/null 2>&1")
+    return "\n".join(lines) + "\n"
+
+
+def get_auto_sync_payload() -> dict:
+    cfg = read_auto_sync_config()
+    state = {}
+    if AUTO_SYNC_STATE_FILE.is_file():
+        try:
+            raw_s = json.loads(AUTO_SYNC_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw_s, dict):
+                state = raw_s
+        except (OSError, json.JSONDecodeError):
+            state = {}
+    log_text = "No auto-sync cron events yet."
+    if AUTO_SYNC_LOG_FILE.is_file():
+        try:
+            log_text = "\n".join(AUTO_SYNC_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
+        except OSError:
+            pass
+    return {
+        "config": cfg,
+        "state": state,
+        "log": log_text,
+        "unsynced_logs": get_unsynced_ad_logs_count(),
+        "cron_installed": AUTO_SYNC_CRON_FILE.is_file(),
+        "cron_file": str(AUTO_SYNC_CRON_FILE),
+        "cron_preview": build_auto_sync_cron(cfg),
+    }
+
+
+def save_auto_sync_config(payload: dict) -> tuple:
+    ads_interval = str(payload.get("ads_interval", "5m")).strip()
+    if ads_interval not in ADS_CRON_EXPRS:
+        return False, "Invalid Ads sync interval."
+    ott_interval = str(payload.get("ott_interval", "24h")).strip()
+    if ott_interval not in ("24h", "12h", "6h"):
+        return False, "Invalid OTT sync interval."
+    try:
+        ott_hour = int(payload.get("ott_hour", 2))
+    except (TypeError, ValueError):
+        return False, "OTT daily hour must be 0 to 23."
+    if ott_hour < 0 or ott_hour > 23:
+        return False, "OTT daily hour must be between 0 and 23."
+    ott_mode = str(payload.get("ott_mode", "full")).strip()
+    if ott_mode not in ("full", "images", "videos", "videos_first"):
+        return False, "Invalid OTT sync mode."
+
+    clean_cfg = {
+        "ads_enabled": bool(payload.get("ads_enabled", False)),
+        "ads_interval": ads_interval,
+        "ott_enabled": bool(payload.get("ott_enabled", False)),
+        "ott_interval": ott_interval,
+        "ott_hour": ott_hour,
+        "ott_mode": ott_mode,
+        "catch_up_on_reconnect": bool(payload.get("catch_up_on_reconnect", True)),
+    }
+
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        AUTO_SYNC_FILE.write_text(json.dumps(clean_cfg, indent=2), encoding="utf-8")
+    except OSError as exc:
+        return False, f"Failed to write auto_sync.json: {exc}"
+
+    cron_note = "Saved."
+    if AUTO_SYNC_CRON_FILE.parent.is_dir():
+        try:
+            if clean_cfg["ads_enabled"] or clean_cfg["ott_enabled"]:
+                AUTO_SYNC_CRON_FILE.write_text(build_auto_sync_cron(clean_cfg), encoding="utf-8")
+                os.chmod(AUTO_SYNC_CRON_FILE, 0o644)
+                cron_note = f"Auto-sync cron updated at {AUTO_SYNC_CRON_FILE}."
+            elif AUTO_SYNC_CRON_FILE.is_file():
+                AUTO_SYNC_CRON_FILE.unlink()
+                cron_note = "Auto-sync disabled and cron removed."
+            else:
+                cron_note = "Auto-sync disabled."
+        except PermissionError:
+            cron_note = "Saved config (run UI as root/systemd to write /etc/cron.d/nioxon-auto-sync)."
+        except OSError as exc:
+            return False, f"Saved config, but failed updating cron: {exc}"
+
+    return True, cron_note
+
+
 # ---------------- Netplan Wi-Fi Manager Helpers ----------------
 def yaml_dq(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
@@ -1913,7 +2084,11 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
         if path == "/api/sync/status":
             with state_lock:
                 sstate = dict(sync_state)
-            self.send_json(200, {"sync": sstate, "master": get_master_info()})
+            self.send_json(200, {"sync": sstate, "master": get_master_info(), "autosync": get_auto_sync_payload()})
+            return
+
+        if path == "/api/sync/autosync":
+            self.send_json(200, get_auto_sync_payload())
             return
 
         if path == "/api/qr/config":
@@ -2049,6 +2224,18 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
             self.send_json(202, {"ok": True, "message": msg})
             return
 
+        if path == "/api/sync/autosync":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            ok, msg = save_auto_sync_config(payload)
+            if not ok:
+                self.send_json(400, {"error": msg})
+                return
+            self.send_json(200, {"ok": True, "message": msg, **get_auto_sync_payload()})
+            return
+
         if path == "/api/clone/prepare-master":
             ok, msg = clear_master_bus_identity()
             self.send_json(200, {"ok": ok, "message": msg, "master": get_master_info()})
@@ -2090,6 +2277,18 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(409, {"error": msg})
                 return
             self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/sync/autosync":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            ok, msg = save_auto_sync_config(payload)
+            if not ok:
+                self.send_json(400, {"error": msg})
+                return
+            self.send_json(200, {"ok": True, "message": msg, **get_auto_sync_payload()})
             return
 
         if path == "/api/wifi/save":
@@ -2191,6 +2390,18 @@ class NioxonUIHandler(BaseHTTPRequestHandler):
                 self.send_json(code, {"error": msg})
                 return
             self.send_json(202, {"ok": True, "message": msg})
+            return
+
+        if path == "/api/sync/autosync":
+            payload, err = self.read_json_body()
+            if err:
+                self.send_json(400, {"error": err})
+                return
+            ok, msg = save_auto_sync_config(payload)
+            if not ok:
+                self.send_json(400, {"error": msg})
+                return
+            self.send_json(200, {"ok": True, "message": msg, **get_auto_sync_payload()})
             return
 
         if path == "/api/wifi-test":
