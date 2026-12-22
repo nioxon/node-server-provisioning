@@ -536,6 +536,9 @@
     document.querySelectorAll('.tab-panel').forEach((panel) => {
       panel.classList.toggle('hidden', panel.id !== `tab-${tabName}`);
     });
+    if (tabName === 'qr') {
+      renderQrPosterPreview();
+    }
   }
 
   function openConfirmModal(title, body, onConfirm) {
@@ -908,6 +911,645 @@
     });
   });
 
+  // ---------------- Offline ISO-18004 QR Encoder (V1-V12, ECC H/M) ----------------
+  const qrEngine = (() => {
+    const EXP = new Uint8Array(512);
+    const LOG = new Uint8Array(256);
+    let x = 1;
+    for (let i = 0; i < 255; i += 1) {
+      EXP[i] = x;
+      EXP[i + 255] = x;
+      LOG[x] = i;
+      x <<= 1;
+      if (x & 0x100) x ^= 0x11d;
+    }
+
+    function gfMul(a, b) {
+      return (a === 0 || b === 0) ? 0 : EXP[LOG[a] + LOG[b]];
+    }
+
+    function rsGeneratorPoly(ecCount) {
+      let poly = [1];
+      for (let i = 0; i < ecCount; i += 1) {
+        const factor = [1, EXP[i]];
+        const next = new Array(poly.length + 1).fill(0);
+        for (let j = 0; j < poly.length; j += 1) {
+          for (let k = 0; k < factor.length; k += 1) {
+            next[j + k] ^= gfMul(poly[j], factor[k]);
+          }
+        }
+        poly = next;
+      }
+      return poly;
+    }
+
+    function rsRemainder(dataBytes, ecCount) {
+      const gen = rsGeneratorPoly(ecCount);
+      const res = new Uint8Array(dataBytes.length + ecCount);
+      res.set(dataBytes, 0);
+      for (let i = 0; i < dataBytes.length; i += 1) {
+        const coef = res[i];
+        if (coef !== 0) {
+          for (let j = 1; j < gen.length; j += 1) {
+            res[i + j] ^= gfMul(gen[j], coef);
+          }
+        }
+      }
+      return res.slice(dataBytes.length);
+    }
+
+    const SPECS_H = {
+      1:  { blocks: [[1, 26, 9]], align: [], rem: 0 },
+      2:  { blocks: [[1, 44, 16]], align: [6, 18], rem: 7 },
+      3:  { blocks: [[2, 35, 13]], align: [6, 22], rem: 7 },
+      4:  { blocks: [[4, 25, 9]], align: [6, 26], rem: 7 },
+      5:  { blocks: [[2, 33, 11], [2, 34, 12]], align: [6, 30], rem: 7 },
+      6:  { blocks: [[4, 43, 15]], align: [6, 34], rem: 7 },
+      7:  { blocks: [[4, 39, 13], [1, 40, 14]], align: [6, 22, 38], rem: 0 },
+      8:  { blocks: [[4, 40, 14], [2, 41, 15]], align: [6, 24, 42], rem: 0 },
+      9:  { blocks: [[4, 36, 12], [4, 37, 13]], align: [6, 26, 46], rem: 0 },
+      10: { blocks: [[6, 43, 15], [2, 44, 16]], align: [6, 28, 50], rem: 0 },
+      11: { blocks: [[3, 36, 12], [8, 37, 13]], align: [6, 30, 54], rem: 0 },
+      12: { blocks: [[7, 42, 14], [4, 43, 15]], align: [6, 32, 58], rem: 0 },
+    };
+
+    const SPECS_M = {
+      1:  { blocks: [[1, 26, 16]], align: [], rem: 0 },
+      2:  { blocks: [[1, 44, 28]], align: [6, 18], rem: 7 },
+      3:  { blocks: [[1, 70, 44]], align: [6, 22], rem: 7 },
+      4:  { blocks: [[2, 50, 32]], align: [6, 26], rem: 7 },
+      5:  { blocks: [[2, 67, 43]], align: [6, 30], rem: 7 },
+      6:  { blocks: [[4, 43, 27]], align: [6, 34], rem: 7 },
+      7:  { blocks: [[4, 49, 31]], align: [6, 22, 38], rem: 0 },
+      8:  { blocks: [[2, 60, 38], [2, 61, 39]], align: [6, 24, 42], rem: 0 },
+      9:  { blocks: [[3, 58, 36], [2, 59, 37]], align: [6, 26, 46], rem: 0 },
+      10: { blocks: [[4, 69, 43], [1, 70, 44]], align: [6, 28, 50], rem: 0 },
+      11: { blocks: [[1, 80, 50], [4, 81, 51]], align: [6, 30, 54], rem: 0 },
+      12: { blocks: [[6, 58, 36], [2, 59, 37]], align: [6, 32, 58], rem: 0 },
+    };
+
+    function utf8Bytes(str) {
+      return Array.from(new TextEncoder().encode(str));
+    }
+
+    function totalDataCodewords(spec) {
+      return spec.blocks.reduce((sum, b) => sum + b[0] * b[2], 0);
+    }
+
+    function chooseVersion(byteLen, specsTable) {
+      for (let v = 1; v <= 12; v += 1) {
+        const spec = specsTable[v];
+        const ccBits = v >= 10 ? 16 : 8;
+        if (4 + ccBits + byteLen * 8 <= totalDataCodewords(spec) * 8) {
+          return { version: v, spec };
+        }
+      }
+      return null;
+    }
+
+    function encodeDataBits(bytes, version, totalDataCw) {
+      const bits = [];
+      const pushBits = (val, count) => {
+        for (let i = count - 1; i >= 0; i -= 1) bits.push((val >>> i) & 1);
+      };
+      pushBits(0b0100, 4);
+      pushBits(bytes.length, version >= 10 ? 16 : 8);
+      for (let i = 0; i < bytes.length; i += 1) pushBits(bytes[i], 8);
+
+      const capBits = totalDataCw * 8;
+      const term = Math.min(4, capBits - bits.length);
+      for (let i = 0; i < term; i += 1) bits.push(0);
+      while (bits.length % 8 !== 0) bits.push(0);
+
+      const codewords = [];
+      for (let i = 0; i < bits.length; i += 8) {
+        let cw = 0;
+        for (let b = 0; b < 8; b += 1) cw = (cw << 1) | bits[i + b];
+        codewords.push(cw);
+      }
+      const pads = [0xec, 0x11];
+      let padIdx = 0;
+      while (codewords.length < totalDataCw) {
+        codewords.push(pads[padIdx % 2]);
+        padIdx += 1;
+      }
+      return codewords;
+    }
+
+    function buildCodewordsWithEc(dataCw, spec) {
+      const dataBlocks = [];
+      const ecBlocks = [];
+      let offset = 0;
+      for (const [count, totalPerBlock, dataPerBlock] of spec.blocks) {
+        const ecCount = totalPerBlock - dataPerBlock;
+        for (let i = 0; i < count; i += 1) {
+          const blk = dataCw.slice(offset, offset + dataPerBlock);
+          offset += dataPerBlock;
+          dataBlocks.push(blk);
+          ecBlocks.push(Array.from(rsRemainder(blk, ecCount)));
+        }
+      }
+      const out = [];
+      const maxDataLen = Math.max(...dataBlocks.map((b) => b.length));
+      for (let i = 0; i < maxDataLen; i += 1) {
+        for (const blk of dataBlocks) if (i < blk.length) out.push(blk[i]);
+      }
+      const maxEcLen = Math.max(...ecBlocks.map((b) => b.length));
+      for (let i = 0; i < maxEcLen; i += 1) {
+        for (const blk of ecBlocks) if (i < blk.length) out.push(blk[i]);
+      }
+      return out;
+    }
+
+    function createMatrix(size) {
+      return Array.from({ length: size }, () => new Int8Array(size).fill(-1));
+    }
+
+    function placeFinder(m, isFunc, row, col) {
+      for (let r = -1; r <= 7; r += 1) {
+        for (let c = -1; c <= 7; c += 1) {
+          const rr = row + r;
+          const cc = col + c;
+          if (rr < 0 || cc < 0 || rr >= m.length || cc >= m.length) continue;
+          isFunc[rr][cc] = 1;
+          if (r === -1 || r === 7 || c === -1 || c === 7) m[rr][cc] = 0;
+          else if (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4)) m[rr][cc] = 1;
+          else m[rr][cc] = 0;
+        }
+      }
+    }
+
+    function placeAlignment(m, isFunc, row, col) {
+      for (let r = -2; r <= 2; r += 1) {
+        for (let c = -2; c <= 2; c += 1) {
+          const rr = row + r;
+          const cc = col + c;
+          isFunc[rr][cc] = 1;
+          m[rr][cc] = (Math.abs(r) === 2 || Math.abs(c) === 2 || (r === 0 && c === 0)) ? 1 : 0;
+        }
+      }
+    }
+
+    function bchFormat(formatBits5) {
+      let d = formatBits5 << 10;
+      const poly = 0b10100110111;
+      for (let i = 4; i >= 0; i -= 1) if ((d >>> (i + 10)) & 1) d ^= poly << i;
+      return ((formatBits5 << 10) | d) ^ 0b101010000010010;
+    }
+
+    function bchVersion(version) {
+      let d = version << 12;
+      const poly = 0b1111100100101;
+      for (let i = 5; i >= 0; i -= 1) if ((d >>> (i + 12)) & 1) d ^= poly << i;
+      return (version << 12) | d;
+    }
+
+    function placeFormatBits(m, size, eccIndicatorBits, maskId) {
+      const fmt = bchFormat((eccIndicatorBits << 3) | maskId);
+      for (let i = 0; i <= 5; i += 1) m[8][i] = (fmt >>> (14 - i)) & 1;
+      m[8][7] = (fmt >>> 8) & 1;
+      m[8][8] = (fmt >>> 7) & 1;
+      m[7][8] = (fmt >>> 6) & 1;
+      for (let i = 9; i <= 14; i += 1) m[14 - i][8] = (fmt >>> (14 - i)) & 1;
+      for (let i = 0; i <= 7; i += 1) m[size - 1 - i][8] = (fmt >>> (14 - i)) & 1;
+      for (let i = 8; i <= 14; i += 1) m[8][size - 15 + i] = (fmt >>> (14 - i)) & 1;
+    }
+
+    function maskFn(maskId, r, c) {
+      switch (maskId) {
+        case 0: return (r + c) % 2 === 0;
+        case 1: return r % 2 === 0;
+        case 2: return c % 3 === 0;
+        case 3: return (r + c) % 3 === 0;
+        case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+        case 5: return ((r * c) % 2 + (r * c) % 3) === 0;
+        case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+        case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+        default: return false;
+      }
+    }
+
+    function computePenalty(m) {
+      const n = m.length;
+      let penalty = 0;
+      for (let r = 0; r < n; r += 1) {
+        let runH = 1, runV = 1;
+        for (let c = 1; c < n; c += 1) {
+          if (m[r][c] === m[r][c - 1]) runH += 1;
+          else { if (runH >= 5) penalty += 3 + (runH - 5); runH = 1; }
+          if (m[c][r] === m[c - 1][r]) runV += 1;
+          else { if (runV >= 5) penalty += 3 + (runV - 5); runV = 1; }
+        }
+        if (runH >= 5) penalty += 3 + (runH - 5);
+        if (runV >= 5) penalty += 3 + (runV - 5);
+      }
+      for (let r = 0; r < n - 1; r += 1) {
+        for (let c = 0; c < n - 1; c += 1) {
+          const v = m[r][c];
+          if (v === m[r][c + 1] && v === m[r + 1][c] && v === m[r + 1][c + 1]) penalty += 3;
+        }
+      }
+      const pat1 = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0];
+      const pat2 = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1];
+      for (let r = 0; r < n; r += 1) {
+        for (let c = 0; c <= n - 11; c += 1) {
+          let mh1 = true, mh2 = true, mv1 = true, mv2 = true;
+          for (let k = 0; k < 11; k += 1) {
+            if (m[r][c + k] !== pat1[k]) mh1 = false;
+            if (m[r][c + k] !== pat2[k]) mh2 = false;
+            if (m[c + k][r] !== pat1[k]) mv1 = false;
+            if (m[c + k][r] !== pat2[k]) mv2 = false;
+          }
+          if (mh1 || mh2) penalty += 40;
+          if (mv1 || mv2) penalty += 40;
+        }
+      }
+      let dark = 0;
+      for (let r = 0; r < n; r += 1) for (let c = 0; c < n; c += 1) if (m[r][c]) dark += 1;
+      penalty += Math.min(Math.floor(Math.abs((dark * 100) / (n * n) - 50) / 5), 10) * 10;
+      return penalty;
+    }
+
+    function encode(text, preferLevel = 'H') {
+      const bytes = utf8Bytes(String(text || ''));
+      let chosen = preferLevel === 'M' ? chooseVersion(bytes.length, SPECS_M) : chooseVersion(bytes.length, SPECS_H);
+      let eccLevel = preferLevel === 'M' ? 'M' : 'H';
+      if (!chosen && eccLevel === 'H') {
+        chosen = chooseVersion(bytes.length, SPECS_M);
+        eccLevel = 'M';
+      }
+      if (!chosen) throw new Error('QR payload too long (max ~290 bytes). Shorten SSID or password.');
+
+      const { version, spec } = chosen;
+      const size = version * 4 + 17;
+      const streamCw = buildCodewordsWithEc(encodeDataBits(bytes, version, totalDataCodewords(spec)), spec);
+      const streamBits = [];
+      for (const cw of streamCw) for (let b = 7; b >= 0; b -= 1) streamBits.push((cw >>> b) & 1);
+      for (let r = 0; r < spec.rem; r += 1) streamBits.push(0);
+
+      const base = createMatrix(size);
+      const isFunc = createMatrix(size);
+      for (let r = 0; r < size; r += 1) isFunc[r].fill(0);
+
+      placeFinder(base, isFunc, 0, 0);
+      placeFinder(base, isFunc, 0, size - 7);
+      placeFinder(base, isFunc, size - 7, 0);
+      for (let i = 8; i < size - 8; i += 1) {
+        isFunc[6][i] = 1; isFunc[i][6] = 1;
+        base[6][i] = (i % 2 === 0) ? 1 : 0;
+        base[i][6] = (i % 2 === 0) ? 1 : 0;
+      }
+      for (const r of spec.align) {
+        for (const c of spec.align) {
+          if ((r <= 8 && c <= 8) || (r <= 8 && c >= size - 8) || (r >= size - 8 && c <= 8)) continue;
+          placeAlignment(base, isFunc, r, c);
+        }
+      }
+      for (let i = 0; i <= 8; i += 1) { isFunc[8][i] = 1; isFunc[i][8] = 1; }
+      for (let i = size - 8; i < size; i += 1) { isFunc[8][i] = 1; isFunc[i][8] = 1; }
+      isFunc[size - 8][8] = 1;
+      base[size - 8][8] = 1;
+
+      if (version >= 7) {
+        const vbits = bchVersion(version);
+        for (let i = 0; i < 18; i += 1) {
+          const bit = (vbits >>> i) & 1;
+          const r = Math.floor(i / 3), c = size - 11 + (i % 3);
+          isFunc[r][c] = 1; base[r][c] = bit;
+          isFunc[c][r] = 1; base[c][r] = bit;
+        }
+      }
+
+      let bitIdx = 0, upward = true;
+      for (let col = size - 1; col >= 1; col -= 2) {
+        if (col === 6) col -= 1;
+        for (let i = 0; i < size; i += 1) {
+          const row = upward ? (size - 1 - i) : i;
+          for (let dc = 0; dc < 2; dc += 1) {
+            const cc = col - dc;
+            if (!isFunc[row][cc]) {
+              base[row][cc] = bitIdx < streamBits.length ? streamBits[bitIdx] : 0;
+              bitIdx += 1;
+            }
+          }
+        }
+        upward = !upward;
+      }
+
+      const eccBits = eccLevel === 'H' ? 0b10 : 0b00;
+      let bestMatrix = null, bestPenalty = Number.POSITIVE_INFINITY;
+      for (let maskId = 0; maskId < 8; maskId += 1) {
+        const cand = base.map((row) => Int8Array.from(row));
+        for (let r = 0; r < size; r += 1) {
+          for (let c = 0; c < size; c += 1) if (!isFunc[r][c] && maskFn(maskId, r, c)) cand[r][c] ^= 1;
+        }
+        placeFormatBits(cand, size, eccBits, maskId);
+        const pen = computePenalty(cand);
+        if (pen < bestPenalty) { bestPenalty = pen; bestMatrix = cand; }
+      }
+      return { size, version, eccLevel, modules: bestMatrix };
+    }
+
+    return { encode };
+  })();
+
+  // ---------------- PhonePe-Style Bus Wi-Fi QR Poster Renderer ----------------
+  const QR_SIZE_PRESETS = {
+    standee_4x6: { width: 1200, height: 1800, printClass: 'print-single-4x6' },
+    poster_a5:   { width: 1748, height: 2480, printClass: 'print-single-a5' },
+    sticker_4x5: { width: 1200, height: 1500, printClass: 'print-single-4x5' },
+    square_4x4:  { width: 1200, height: 1200, printClass: 'print-single-4x4' },
+  };
+
+  function escapeWifiField(val) {
+    return String(val || '').replace(/([\\;,:"])/g, '\\$1');
+  }
+
+  function buildWifiQrPayload(cfg) {
+    const ssid = String(cfg.bus_wifi_ssid || 'NioxPlay-Bus').trim();
+    const sec = cfg.bus_wifi_security === 'WPA' ? 'WPA' : 'nopass';
+    const pass = sec === 'WPA' ? String(cfg.bus_wifi_password || '') : '';
+    const edgeIp = String(cfg.edge_ip || '192.168.1.2').trim();
+    const busNo = String(cfg.bus_number || '').trim();
+    let payload = `WIFI:T:${sec};S:${escapeWifiField(ssid)};`;
+    if (sec === 'WPA') payload += `P:${escapeWifiField(pass)};`;
+    if (edgeIp) payload += `IP:${escapeWifiField(edgeIp)};`;
+    if (busNo) payload += `B:${escapeWifiField(busNo)};`;
+    return `${payload};`;
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+  }
+
+  function fitCanvasText(ctx, text, maxW, startPx, weight, family) {
+    let px = startPx;
+    while (px > 16) {
+      ctx.font = `${weight} ${px}px ${family}`;
+      if (ctx.measureText(text).width <= maxW) break;
+      px -= 2;
+    }
+    return px;
+  }
+
+  function loadImageOptional(src) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  function drawVectorNioxIcon(ctx, x, y, size) {
+    ctx.save();
+    const grad = ctx.createLinearGradient(x, y, x + size, y + size);
+    grad.addColorStop(0, '#7c3aed');
+    grad.addColorStop(1, '#2563eb');
+    roundRectPath(ctx, x, y, size, size, size * 0.24);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(x + size * 0.34, y + size * 0.24);
+    ctx.lineTo(x + size * 0.76, y + size * 0.5);
+    ctx.lineTo(x + size * 0.34, y + size * 0.76);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  let qrFullLogoCache;
+  let qrIconLogoCache;
+
+  async function renderPosterCanvas(canvas, cfg) {
+    const preset = QR_SIZE_PRESETS[cfg.card_size] || QR_SIZE_PRESETS.standee_4x6;
+    const W = preset.width;
+    const H = preset.height;
+    const S = W / 1200;
+    const isSquare = W === H;
+    const isDark = cfg.theme === 'nioxplay_dark';
+    const fontFamily = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+
+    if (qrFullLogoCache === undefined) qrFullLogoCache = await loadImageOptional('/assets/logo-full.png');
+    if (qrIconLogoCache === undefined) qrIconLogoCache = await loadImageOptional('/assets/logo-icon.png');
+
+    const payload = buildWifiQrPayload(cfg);
+    const qr = qrEngine.encode(payload, cfg.embed_logo ? 'H' : 'M');
+
+    const accentPrimary = '#5f259f';
+    const accentSecondary = '#312e81';
+    const bgColor = isDark ? '#0b1020' : '#ffffff';
+    const textPrimary = isDark ? '#f8fafc' : '#0f172a';
+    const textMuted = isDark ? '#94a3b8' : '#475569';
+    const boxBg = isDark ? '#141c33' : '#f8fafc';
+    const boxBorder = isDark ? 'rgba(255,255,255,0.14)' : '#e2e8f0';
+
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.strokeStyle = isDark ? 'rgba(129, 140, 248, 0.35)' : '#cbd5e1';
+    ctx.lineWidth = 4 * S;
+    ctx.strokeRect(18 * S, 18 * S, W - 36 * S, H - 36 * S);
+
+    const headerH = (isSquare ? 225 : (H / W >= 1.45 ? 310 : 255)) * S;
+    const grad = ctx.createLinearGradient(0, 0, W, headerH);
+    grad.addColorStop(0, '#4c1d95');
+    grad.addColorStop(0.55, accentPrimary);
+    grad.addColorStop(1, accentSecondary);
+
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(W, 0);
+    ctx.lineTo(W, headerH - 42 * S);
+    ctx.quadraticCurveTo(W / 2, headerH + 38 * S, 0, headerH - 42 * S);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    const padTop = 30 * S;
+    if (qrFullLogoCache) {
+      const targetLogoH = (isSquare ? 82 : 106) * S;
+      const logoW = targetLogoH * (qrFullLogoCache.width / qrFullLogoCache.height);
+      ctx.drawImage(qrFullLogoCache, (W - logoW) / 2, padTop, logoW, targetLogoH);
+    } else {
+      const iconSz = (isSquare ? 68 : 84) * S;
+      drawVectorNioxIcon(ctx, W / 2 - 220 * S, padTop + 8 * S, iconSz);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${Math.round((isSquare ? 62 : 74) * S)}px ${fontFamily}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('NioxPlay', W / 2 - 115 * S, padTop + 8 * S + iconSz / 2);
+      ctx.textBaseline = 'alphabetic';
+    }
+
+    const pillText = (cfg.operator_name || '0-DATA IN-BUS ENTERTAINMENT').trim().toUpperCase();
+    ctx.font = `800 ${Math.round(24 * S)}px ${fontFamily}`;
+    const pillW = Math.min(W - 120 * S, ctx.measureText(pillText).width + 64 * S);
+    const pillH = 48 * S;
+    const pillY = headerH - (isSquare ? 96 : 112) * S;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    roundRectPath(ctx, (W - pillW) / 2, pillY, pillW, pillH, pillH / 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.lineWidth = 2 * S;
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(pillText, W / 2, pillY + pillH / 2 + 1 * S);
+
+    const busNumber = String(cfg.bus_number || '').trim();
+    let curY = headerH + (isSquare ? 34 : 52) * S;
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = isDark ? '#c4b5fd' : accentPrimary;
+    const headline = 'SCAN & WATCH FREE MOVIES';
+    const hlSize = fitCanvasText(ctx, headline, W - 120 * S, Math.round(isSquare ? 42 : 48) * S, 900, fontFamily);
+    ctx.font = `900 ${hlSize}px ${fontFamily}`;
+    ctx.fillText(headline, W / 2, curY);
+
+    curY += (isSquare ? 38 : 44) * S;
+    ctx.fillStyle = textMuted;
+    ctx.font = `600 ${Math.round((isSquare ? 24 : 28) * S)}px ${fontFamily}`;
+    ctx.fillText('Open NioxPlay App (Travel Mode) or Phone Camera', W / 2, curY);
+
+    const footerReserved = (isSquare ? 290 : (H / W >= 1.45 ? 500 : 410)) * S;
+    const qrBoxSize = Math.min(W * (isSquare ? 0.56 : 0.68), H - curY - footerReserved);
+    const qrX = (W - qrBoxSize) / 2;
+    const qrY = curY + (isSquare ? 22 : 34) * S;
+
+    ctx.save();
+    ctx.shadowColor = isDark ? 'rgba(0,0,0,0.65)' : 'rgba(15, 23, 42, 0.14)';
+    ctx.shadowBlur = 28 * S;
+    ctx.shadowOffsetY = 10 * S;
+    ctx.fillStyle = '#ffffff';
+    roundRectPath(ctx, qrX, qrY, qrBoxSize, qrBoxSize, 32 * S);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = isDark ? '#ffffff' : accentPrimary;
+    ctx.lineWidth = 6 * S;
+    roundRectPath(ctx, qrX, qrY, qrBoxSize, qrBoxSize, 32 * S);
+    ctx.stroke();
+
+    const padQr = qrBoxSize * 0.085;
+    const modSize = (qrBoxSize - padQr * 2) / qr.size;
+    ctx.fillStyle = '#090a0f';
+    for (let r = 0; r < qr.size; r += 1) {
+      for (let c = 0; c < qr.size; c += 1) {
+        if (qr.modules[r][c]) {
+          ctx.fillRect(qrX + padQr + c * modSize, qrY + padQr + r * modSize, Math.ceil(modSize), Math.ceil(modSize));
+        }
+      }
+    }
+
+    if (cfg.embed_logo) {
+      const badgeSize = qrBoxSize * 0.19;
+      const bx = qrX + (qrBoxSize - badgeSize) / 2;
+      const by = qrY + (qrBoxSize - badgeSize) / 2;
+      ctx.fillStyle = '#ffffff';
+      roundRectPath(ctx, bx - 8 * S, by - 8 * S, badgeSize + 16 * S, badgeSize + 16 * S, 22 * S);
+      ctx.fill();
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 3 * S;
+      ctx.stroke();
+      if (qrIconLogoCache) {
+        ctx.drawImage(qrIconLogoCache, bx, by, badgeSize, badgeSize);
+      } else {
+        drawVectorNioxIcon(ctx, bx, by, badgeSize);
+      }
+    }
+
+    const infoTop = qrY + qrBoxSize + (isSquare ? 26 : 42) * S;
+    const infoW = W - 120 * S;
+    const infoX = 60 * S;
+    const infoH = (isSquare ? 148 : 225) * S;
+    ctx.fillStyle = boxBg;
+    roundRectPath(ctx, infoX, infoTop, infoW, infoH, 24 * S);
+    ctx.fill();
+    ctx.strokeStyle = boxBorder;
+    ctx.lineWidth = 3 * S;
+    ctx.stroke();
+
+    const ssid = String(cfg.bus_wifi_ssid || 'NioxPlay-Bus').trim();
+    const secLabel = cfg.bus_wifi_security === 'WPA'
+      ? (cfg.show_password ? `Pass: ${cfg.bus_wifi_password || ''}` : 'WPA2 Protected')
+      : 'Open Wi-Fi (No Password)';
+    const edgeIp = String(cfg.edge_ip || '192.168.1.2').trim();
+    const portalDomain = String(cfg.portal_domain || 'nioxplay.lan').trim();
+
+    if (isSquare) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `700 ${Math.round(22 * S)}px ${fontFamily}`;
+      ctx.fillText(busNumber ? `BUS: ${busNumber}  •  WI-FI NETWORK` : 'BUS WI-FI NETWORK', W / 2, infoTop + 40 * S);
+      ctx.fillStyle = textPrimary;
+      ctx.font = `900 ${fitCanvasText(ctx, ssid, infoW - 48 * S, Math.round(38 * S), 900, fontFamily)}px ${fontFamily}`;
+      ctx.fillText(ssid, W / 2, infoTop + 86 * S);
+      ctx.fillStyle = textMuted;
+      ctx.font = `700 ${Math.round(22 * S)}px ${fontFamily}`;
+      ctx.fillText(`${secLabel}  •  http://${edgeIp}`, W / 2, infoTop + 124 * S);
+    } else {
+      ctx.fillStyle = textMuted;
+      ctx.font = `700 ${Math.round(24 * S)}px ${fontFamily}`;
+      ctx.fillText(busNumber ? `BUS NO: ${busNumber}  •  WI-FI NAME (SSID)` : 'BUS WI-FI NAME (SSID)', W / 2, infoTop + 46 * S);
+      ctx.fillStyle = textPrimary;
+      ctx.font = `900 ${fitCanvasText(ctx, ssid, infoW - 60 * S, Math.round(46 * S), 900, fontFamily)}px ${fontFamily}`;
+      ctx.fillText(ssid, W / 2, infoTop + 102 * S);
+
+      ctx.strokeStyle = boxBorder;
+      ctx.lineWidth = 2 * S;
+      ctx.beginPath();
+      ctx.moveTo(infoX + 36 * S, infoTop + 128 * S);
+      ctx.lineTo(infoX + infoW - 36 * S, infoTop + 128 * S);
+      ctx.stroke();
+
+      const col1X = infoX + infoW * 0.25;
+      const col2X = infoX + infoW * 0.75;
+      ctx.fillStyle = textMuted;
+      ctx.font = `700 ${Math.round(20 * S)}px ${fontFamily}`;
+      ctx.fillText('SECURITY / PASSWORD', col1X, infoTop + 162 * S);
+      ctx.fillText('SERVER IP / PORTAL', col2X, infoTop + 162 * S);
+
+      ctx.fillStyle = textPrimary;
+      ctx.font = `800 ${fitCanvasText(ctx, secLabel, infoW * 0.44, Math.round(27 * S), 800, fontFamily)}px ${fontFamily}`;
+      ctx.fillText(secLabel, col1X, infoTop + 198 * S);
+      const srvLabel = `${edgeIp} (${portalDomain})`;
+      ctx.font = `800 ${fitCanvasText(ctx, srvLabel, infoW * 0.46, Math.round(27 * S), 800, fontFamily)}px ${fontFamily}`;
+      ctx.fillText(srvLabel, col2X, infoTop + 198 * S);
+    }
+
+    const barH = (isSquare ? 88 : 138) * S;
+    const barY = H - barH;
+    ctx.fillStyle = isDark ? '#1e1b4b' : '#f1f5f9';
+    ctx.fillRect(20 * S, barY, W - 40 * S, barH - 20 * S);
+    ctx.fillStyle = isDark ? '#e0e7ff' : '#1e293b';
+    if (isSquare) {
+      ctx.font = `800 ${Math.round(23 * S)}px ${fontFamily}`;
+      ctx.fillText('Movies • Web Series • Shorts • ZERO Mobile Data', W / 2, barY + 38 * S);
+    } else {
+      ctx.font = `800 ${Math.round(26 * S)}px ${fontFamily}`;
+      ctx.fillText('1. Scan QR   •   2. Join Bus Wi-Fi   •   3. Watch Free in HD', W / 2, barY + 46 * S);
+      ctx.fillStyle = textMuted;
+      ctx.font = `600 ${Math.round(22 * S)}px ${fontFamily}`;
+      ctx.fillText('Works with NioxPlay App (Android & TV) & Browser • Zero Mobile Data Used', W / 2, barY + 86 * S);
+    }
+
+    return { payload, version: qr.version, eccLevel: qr.eccLevel, width: W, height: H, preset };
+  }
+
   // ---------------- Bus Wi-Fi QR Poster Generator ----------------
   function readQrPosterInputs() {
     return {
@@ -934,11 +1576,10 @@
   }
 
   async function renderQrPosterPreview() {
-    if (!window.NioxQrPoster || !window.NioxQrEngine) return;
     const cfg = readQrPosterInputs();
     const canvas = $('qr-poster-canvas');
     try {
-      const info = await window.NioxQrPoster.renderPosterCanvas(canvas, cfg);
+      const info = await renderPosterCanvas(canvas, cfg);
       $('qr-payload-preview').textContent = info.payload;
       $('qr-meta-info').textContent = `QR v${info.version} • ECC-${info.eccLevel}`;
       $('qr-dims-pill').textContent = `${info.width} × ${info.height} px`;
@@ -964,7 +1605,7 @@
       $('qr-show-pass').checked = q.show_password !== false;
       $('qr-embed-logo').checked = q.embed_logo !== false;
     } catch {
-      // Keep sensible form defaults if endpoint not loaded
+      // Keep sensible form defaults (also works before nioxon-ui restart)
     } finally {
       toggleQrPasswordVisibility();
       renderQrPosterPreview();
@@ -1021,7 +1662,7 @@
     const sheet = $('qr-print-sheet');
     sheet.replaceChildren();
 
-    const preset = window.NioxQrPoster?.SIZE_PRESETS?.[cfg.card_size];
+    const preset = QR_SIZE_PRESETS[cfg.card_size];
     sheet.className = 'qr-print-sheet ' + (mode === '4up' ? 'print-grid-4up' : (preset?.printClass || 'print-single-4x6'));
     const copies = mode === '4up' ? 4 : 1;
     for (let i = 0; i < copies; i += 1) {

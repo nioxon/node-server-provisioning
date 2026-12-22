@@ -96,8 +96,6 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
-    "/qr-engine.js": ("qr-engine.js", "application/javascript; charset=utf-8"),
-    "/qr-poster.js": ("qr-poster.js", "application/javascript; charset=utf-8"),
     "/assets/logo-full.png": ("assets/logo-full.png", "image/png"),
     "/assets/logo-icon.png": ("assets/logo-icon.png", "image/png"),
 }
