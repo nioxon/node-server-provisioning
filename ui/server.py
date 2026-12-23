@@ -1480,6 +1480,14 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
             if options.get("sync_media", True):
                 update_clone_progress("4/6 Streaming Offline Media Over LAN", 48, "")
                 pub_src = OTT_API_DIR / "storage" / "app" / "public"
+                rc, out = run_remote_ssh(
+                    target_ip, ssh_user, key_path,
+                    f"mkdir -p {shlex.quote(str(pub_src))} /opt/nioxon/media/hls /opt/nioxon/media/apk",
+                    ssh_password, use_sudo=True, timeout_sec=15,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"Failed creating media directories on secondary: {out}")
+
                 if pub_src.is_dir():
                     rc, out = run_rsync_with_progress(
                         f"{pub_src}/",
