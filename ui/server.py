@@ -1452,8 +1452,6 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                 append_clone_log(out[-2000:], ssh_password)
                 if rc != 0:
                     raise RuntimeError("Base stack installation failed on secondary (if offline Ubuntu, pre-install base packages or connect Wi-Fi).")
-            else:
-                disable_temp_clone_nat(nat_state)
 
                 # 3. Sync OTT API (with vendor/) & Vue Frontend (with dist/)
                 update_clone_progress("3/6 Syncing OTT API & Frontend Bundle", 30, "")
@@ -1475,6 +1473,8 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                 if rc != 0:
                     raise RuntimeError(f"Failed syncing Frontend UI: {out}")
                 append_clone_log("✔ OTT API & Frontend bundle synced over LAN.", ssh_password)
+            else:
+                disable_temp_clone_nat(nat_state)
 
             # 4. Sync Media Storage (the heavy payload, streamed live!)
             if options.get("sync_media", True):
