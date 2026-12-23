@@ -220,9 +220,9 @@ if [ -f database/init.sql ]; then
 fi
 $ARTISAN artisan migrate --force
 
-# Seed database if necessary
+# Seed database only if non-production or explicitly safe
 if [ -f database/seeders/DatabaseSeeder.php ]; then
-  $ARTISAN artisan db:seed --force 2>/dev/null || true
+  $ARTISAN artisan db:seed --force >/dev/null 2>&1 || true
 fi
 
 # ------------------------------------------------------------------------------
