@@ -1298,6 +1298,11 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                     )
                     if rc != 0:
                         raise RuntimeError(f"HLS/Media rsync failed: {out}")
+                run_remote_ssh(
+                    target_ip, ssh_user, key_path,
+                    "chown -R www-data:www-data /var/www/nioxplay/api/storage/app/public /opt/nioxon/media 2>/dev/null || true",
+                    ssh_password, use_sudo=True, timeout_sec=30,
+                )
                 append_clone_log("✔ All media assets cloned over LAN.", ssh_password)
 
             # 5. Clone Catalog DB & Strip Bus Identity on Secondary
@@ -1309,7 +1314,9 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                 master_db_pass = db_pass_file.read_text(encoding="utf-8").strip()
                 tables = [
                     "settings", "language", "genres", "actor_director", "series",
-                    "season", "episodes", "movie_videos", "slider", "home_sections", "creator_contents",
+                    "season", "episodes", "movie_videos", "slider", "home_sections",
+                    "creator_contents", "pages", "campaigns", "creatives",
+                    "campaign_targets", "ad_settings", "media_sync_tasks",
                 ]
                 # Only dump tables that actually exist on Master
                 rc, tbl_out, _ = run_cmd(
@@ -1373,7 +1380,7 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
 
                     load_sql_cmd = (
                         "DB_PASS=$(cat /opt/nioxon/config/db.pass) && "
-                        "mysql -unioxplay -p\"$DB_PASS\" -h 127.0.0.1 nioxplay < /tmp/nioxon_clone_catalog.sql && "
+                        "mysql -unioxplay -p\"$DB_PASS\" -h 127.0.0.1 nioxplay -e 'SET FOREIGN_KEY_CHECKS=0; SOURCE /tmp/nioxon_clone_catalog.sql; SET FOREIGN_KEY_CHECKS=1;' && "
                         "rm -f /tmp/nioxon_clone_catalog.sql && "
                         f"sudo -u www-data php {OTT_API_DIR}/artisan cache:clear && "
                         f"sudo -u www-data php {OTT_API_DIR}/artisan config:clear"
