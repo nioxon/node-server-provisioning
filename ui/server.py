@@ -6,6 +6,7 @@ strict input validation, and safe subprocess execution.
 """
 
 import argparse
+import fcntl
 import glob
 import hmac
 import ipaddress
@@ -21,6 +22,7 @@ import signal
 import socket
 import subprocess
 import sys
+import termios
 import threading
 import time
 import urllib.parse
@@ -1070,13 +1072,28 @@ def ensure_clone_keypair() -> Path:
 
 
 def run_pty_command(cmd_args: list, password: str = "", timeout_sec: int = 120) -> tuple:
-    """Execute ssh/scp/ssh-copy-id via a PTY so password auth works without external sshpass."""
+    """Execute ssh/scp via a real controlling PTY so OpenSSH password prompts work under systemd."""
     master_fd, slave_fd = pty.openpty()
+
+    def _setup_ctty():
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    proc_env = os.environ.copy()
+    proc_env.pop("SSH_ASKPASS", None)
+    proc_env.pop("DISPLAY", None)
+    proc_env["SSH_ASKPASS_REQUIRE"] = "never"
+
     proc = subprocess.Popen(
         cmd_args,
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=slave_fd,
+        env=proc_env,
+        preexec_fn=_setup_ctty,
         close_fds=True,
     )
     os.close(slave_fd)
@@ -1233,28 +1250,34 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
         dump_path = Path("/tmp/nioxon_clone_catalog.sql")
 
         try:
-            # 1. Install ephemeral SSH key on secondary over LAN
+            # 1. Install ephemeral SSH key on secondary over LAN (try existing key first, then password PTY)
             update_clone_progress("1/6 Preflight & SSH Auth", 5, "")
             key_path = ensure_clone_keypair()
             pub_key = Path(str(key_path) + ".pub").read_text(encoding="utf-8").strip()
 
-            install_key_cmd = (
-                f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
-                f"grep -qxF {shlex.quote(pub_key)} ~/.ssh/authorized_keys 2>/dev/null || "
-                f"echo {shlex.quote(pub_key)} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
-            )
-            ssh_pw_cmd = [
-                "ssh",
-                "-o", "StrictHostKeyChecking=no",
-                "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ConnectTimeout=10",
-                "-o", "PreferredAuthentications=password,keyboard-interactive,publickey",
-                f"{ssh_user}@{target_ip}",
-                install_key_cmd,
-            ]
-            rc, out = run_pty_command(ssh_pw_cmd, ssh_password, timeout_sec=30)
-            if rc != 0:
-                raise RuntimeError(f"SSH login failed for {ssh_user}@{target_ip}. Check password/username/SSH access.")
+            key_rc, _ = run_remote_ssh(target_ip, ssh_user, key_path, "echo OK", timeout_sec=8)
+            if key_rc != 0:
+                install_key_cmd = (
+                    f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+                    f"grep -qxF {shlex.quote(pub_key)} ~/.ssh/authorized_keys 2>/dev/null || "
+                    f"echo {shlex.quote(pub_key)} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+                )
+                ssh_pw_cmd = [
+                    "ssh",
+                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    "-o", "ConnectTimeout=10",
+                    "-o", "PubkeyAuthentication=no",
+                    "-o", "NumberOfPasswordPrompts=1",
+                    "-o", "PreferredAuthentications=password,keyboard-interactive",
+                    f"{ssh_user}@{target_ip}",
+                    install_key_cmd,
+                ]
+                rc, out = run_pty_command(ssh_pw_cmd, ssh_password, timeout_sec=30)
+                if rc != 0:
+                    detail = clean_ansi(out or "").strip().splitlines()[-1] if (out or "").strip() else f"exit code {rc}"
+                    append_clone_log(f"SSH auth detail: {out.strip()}", ssh_password)
+                    raise RuntimeError(f"SSH login failed for {ssh_user}@{target_ip} ({detail}). Check password/username/SSH access.")
             append_clone_log("✔ SSH key verified on secondary server.", ssh_password)
 
             # Inspect remote NIC & packages
