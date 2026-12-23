@@ -1296,7 +1296,20 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                     remote_nic = ln.split("=", 1)[1].strip()
             append_clone_log(f"✔ Remote NIC detected: {remote_nic}", ssh_password)
 
-            # 2. Push /opt/nioxon provisioner & base packages check
+            # 2. Ensure rsync exists on secondary, then push /opt/nioxon provisioner & base stack
+            update_clone_progress("2/6 Syncing Provisioner & Base Stack", 12, "")
+            ensure_rsync_cmd = (
+                "if ! command -v rsync >/dev/null 2>&1; then "
+                "  export DEBIAN_FRONTEND=noninteractive; "
+                "  apt-get update -qq && apt-get install -y -q rsync; "
+                "fi"
+            )
+            rc, out = run_remote_ssh(target_ip, ssh_user, key_path, ensure_rsync_cmd, ssh_password, use_sudo=True, timeout_sec=180)
+            if rc != 0:
+                append_clone_log(out[-1000:], ssh_password)
+                raise RuntimeError("Secondary server is missing 'rsync' and auto-install failed. Connect Secondary to internet or run on it: sudo apt-get update && sudo apt-get install -y rsync")
+            append_clone_log("✔ Verified rsync on secondary server.", ssh_password)
+
             update_clone_progress("2/6 Syncing Provisioner & Base Stack", 15, "")
             rc, out = run_rsync_with_progress(
                 f"{BASE_DIR}/",

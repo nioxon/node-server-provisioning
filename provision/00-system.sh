@@ -32,7 +32,7 @@ apt-get upgrade $APT_OPTS || true
 
 wait_for_apt_lock
 apt-get install $APT_OPTS --no-install-recommends \
-  software-properties-common unzip zip tar curl wget ca-certificates \
+  software-properties-common rsync unzip zip tar curl wget ca-certificates \
   nano vim net-tools lsof iputils-ping dnsutils util-linux htop iotop \
   jq logrotate cron fail2ban systemd-timesyncd ufw
 
