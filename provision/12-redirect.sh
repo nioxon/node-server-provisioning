@@ -7,29 +7,69 @@ RUNTIME_ENV="/opt/nioxon/config/runtime.env"
 
 echo "📱 Configuring App-First Gateway, Silent Wi-Fi Probes, and Offline APK Hosting..."
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
 CAPTIVE_DIR="/var/www/captive"
 APK_DIR="/opt/nioxon/media/apk"
 
 mkdir -p "$CAPTIVE_DIR"
 mkdir -p "$APK_DIR"
 
+# Remove any broken 0-byte placeholder created by older script versions
+if [ -e "$APK_DIR/nioxplay.apk" ] && [ ! -s "$APK_DIR/nioxplay.apk" ]; then
+  rm -f "$APK_DIR/nioxplay.apk"
+fi
+
 # Ensure APK directory permissions
 chown -R www-data:www-data "$APK_DIR" 2>/dev/null || true
 chmod -R 775 "$APK_DIR" 2>/dev/null || true
 
-# Look for nioxplay.apk on USB drives or local repo to populate if available
+# 1) USB override (always updates if non-empty APK exists on USB)
 for d in /media/* /mnt/*; do
-  if [ -f "$d/nioxplay.apk" ]; then
+  if [ -s "$d/nioxplay.apk" ]; then
     echo "📦 Detected nioxplay.apk on USB drive ($d/nioxplay.apk). Copying to $APK_DIR..."
     cp "$d/nioxplay.apk" "$APK_DIR/nioxplay.apk"
     chmod 644 "$APK_DIR/nioxplay.apk"
+    chown www-data:www-data "$APK_DIR/nioxplay.apk" 2>/dev/null || true
     break
   fi
 done
 
-# If no APK exists yet, create an informative placeholder so endpoint is valid
-if [ ! -f "$APK_DIR/nioxplay.apk" ]; then
-  touch "$APK_DIR/nioxplay.apk"
+# 2) Bundled/local fallback locations if APK not yet installed
+if [ ! -s "$APK_DIR/nioxplay.apk" ]; then
+  for cand in \
+    "$REPO_DIR/assets/nioxplay.apk" \
+    "$REPO_DIR/apk/nioxplay.apk" \
+    "/opt/nioxon/assets/nioxplay.apk" \
+    "/opt/nioxon/apk/nioxplay.apk" \
+    "/var/www/nioxplay/apk/nioxplay.apk" \
+    "/root/nioxplay.apk" \
+    /home/*/nioxplay.apk
+  do
+    if [ -s "$cand" ]; then
+      echo "📦 Found nioxplay.apk at $cand. Copying to $APK_DIR..."
+      cp "$cand" "$APK_DIR/nioxplay.apk"
+      chmod 644 "$APK_DIR/nioxplay.apk"
+      chown www-data:www-data "$APK_DIR/nioxplay.apk" 2>/dev/null || true
+      break
+    fi
+  done
+fi
+
+# 3) Optional remote APK fetch if APK_DOWNLOAD_URL is set and still missing
+if [ ! -s "$APK_DIR/nioxplay.apk" ] && [ -n "${APK_DOWNLOAD_URL:-}" ]; then
+  echo "🌐 Downloading nioxplay.apk from $APK_DOWNLOAD_URL..."
+  if curl -fsSL --connect-timeout 10 --max-time 180 "$APK_DOWNLOAD_URL" -o "$APK_DIR/nioxplay.apk.tmp" && [ -s "$APK_DIR/nioxplay.apk.tmp" ]; then
+    mv "$APK_DIR/nioxplay.apk.tmp" "$APK_DIR/nioxplay.apk"
+    chmod 644 "$APK_DIR/nioxplay.apk"
+    chown www-data:www-data "$APK_DIR/nioxplay.apk" 2>/dev/null || true
+  else
+    rm -f "$APK_DIR/nioxplay.apk.tmp"
+  fi
+fi
+
+if [ ! -s "$APK_DIR/nioxplay.apk" ]; then
+  echo "⚠ No valid nioxplay.apk found yet (place APK at $APK_DIR/nioxplay.apk or run: sudo nioxon set-apk /path/to/app-release.apk)."
 fi
 
 # 1. High-End Glassmorphic App-First Landing Page
@@ -177,6 +217,43 @@ cat > "$CAPTIVE_DIR/index.html" <<EOF
       display: block;
       margin-top: 0.15rem;
     }
+    .btn-disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .apk-helper {
+      display: none;
+      margin-top: -0.25rem;
+      padding: 0.75rem;
+      border-radius: 12px;
+      background: rgba(99, 102, 241, 0.1);
+      border: 1px solid rgba(99, 102, 241, 0.25);
+      font-size: 0.78rem;
+      color: #cbd5e1;
+      text-align: left;
+    }
+    .apk-helper-actions {
+      display: flex;
+      gap: 0.5rem;
+      margin-top: 0.55rem;
+      flex-wrap: wrap;
+    }
+    .btn-mini {
+      flex: 1;
+      min-width: 120px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.5rem 0.75rem;
+      border-radius: 9px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.08);
+      color: #f8fafc;
+      cursor: pointer;
+    }
     .chips {
       display: flex;
       justify-content: center;
@@ -213,22 +290,30 @@ cat > "$CAPTIVE_DIR/index.html" <<EOF
     
     <div class="actions">
       <!-- Android: Play Store + Direct Offline APK Fallback -->
-      <a id="playstore-btn" href="market://details?id=com.nioxon.nioxplay&hl=en_IN" class="btn btn-primary" style="display:none;">
+      <a id="playstore-btn" href="https://play.google.com/store/apps/details?id=com.nioxon.nioxplay&amp;hl=en_IN" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
         <span>▶️</span>
         <div>
           <div>Get App on Google Play</div>
-          <span class="btn-subtext">Recommended for Android (uses Mobile Data to install)</span>
+          <span class="btn-subtext">Official Android App (uses Mobile Data to install)</span>
         </div>
       </a>
 
       <!-- Direct Offline APK Download for Android users without mobile data -->
-      <a id="apk-btn" href="/nioxplay.apk" class="btn btn-secondary" download="nioxplay.apk">
+      <a id="apk-btn" href="/nioxplay.apk" type="application/vnd.android.package-archive" download="nioxplay.apk" class="btn btn-secondary">
         <span>🤖</span>
         <div>
-          <div>Download Offline APK (0 Data)</div>
-          <span class="btn-subtext">Direct install directly from bus server</span>
+          <div id="apk-btn-title">Download Offline APK (0 Data)</div>
+          <span class="btn-subtext" id="apk-btn-sub">Direct install from bus server (checking file...)</span>
         </div>
       </a>
+
+      <div id="apk-chrome-helper" class="apk-helper">
+        <div>Download didn't start inside Wi-Fi popup? Open directly in Chrome or copy link:</div>
+        <div class="apk-helper-actions">
+          <a id="apk-chrome-btn" href="/nioxplay.apk" class="btn-mini">Open in Chrome</a>
+          <button type="button" id="apk-copy-btn" class="btn-mini">Copy APK Link</button>
+        </div>
+      </div>
 
       <!-- Instant Web Player for iOS / Browser users -->
       <a id="browser-btn" href="http://${LAN_IP:-192.168.1.2}" class="btn btn-secondary">
@@ -260,13 +345,46 @@ cat > "$CAPTIVE_DIR/index.html" <<EOF
       var isIOS = /iPhone|iPad|iPod/i.test(ua);
       var playBtn = document.getElementById('playstore-btn');
       var apkBtn = document.getElementById('apk-btn');
+      var apkTitle = document.getElementById('apk-btn-title');
+      var apkSub = document.getElementById('apk-btn-sub');
+      var apkHelper = document.getElementById('apk-chrome-helper');
+      var apkChromeBtn = document.getElementById('apk-chrome-btn');
+      var apkCopyBtn = document.getElementById('apk-copy-btn');
       var browserBtn = document.getElementById('browser-btn');
       var browserTitle = document.getElementById('browser-btn-title');
       var browserSub = document.getElementById('browser-btn-sub');
       var subtitle = document.getElementById('platform-subtitle');
       var webUrl = 'http://${LAN_IP:-192.168.1.2}';
+      var playWebUrl = 'https://play.google.com/store/apps/details?id=com.nioxon.nioxplay&hl=en_IN';
+      var apkReady = false;
+      var apkFullUrl = (window.location.origin || webUrl) + '/nioxplay.apk';
+
+      if (apkChromeBtn) {
+        if (isAndroid) {
+          var hostPath = (window.location.host || '${LAN_IP:-192.168.1.2}') + '/nioxplay.apk';
+          apkChromeBtn.href = 'intent://' + hostPath + '#Intent;scheme=http;package=com.android.chrome;S.browser_fallback_url=' + encodeURIComponent(apkFullUrl) + ';end';
+        } else {
+          apkChromeBtn.href = apkFullUrl;
+        }
+      }
+
+      if (apkCopyBtn) {
+        apkCopyBtn.addEventListener('click', function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(apkFullUrl).then(function () {
+              apkCopyBtn.textContent = 'Copied!';
+              setTimeout(function () { apkCopyBtn.textContent = 'Copy APK Link'; }, 2000);
+            }).catch(function () {
+              window.prompt('Copy this APK link and paste into Chrome:', apkFullUrl);
+            });
+          } else {
+            window.prompt('Copy this APK link and paste into Chrome:', apkFullUrl);
+          }
+        });
+      }
 
       if (isIOS) {
+        if (playBtn) playBtn.style.display = 'none';
         if (apkBtn) apkBtn.style.display = 'none';
         if (browserBtn) {
           browserBtn.className = 'btn btn-primary';
@@ -274,32 +392,51 @@ cat > "$CAPTIVE_DIR/index.html" <<EOF
         }
         if (browserTitle) browserTitle.textContent = 'Open NioxPlay in Safari';
         if (browserSub) browserSub.textContent = 'Redirecting to ' + webUrl + ' ...';
-        if (subtitle) subtitle.innerHTML = 'iPhone/iPad detected — opening NioxPlay Web Player in your browser...';
+        if (subtitle) subtitle.textContent = 'iPhone/iPad detected — opening NioxPlay Web Player in your browser...';
         setTimeout(function () {
           window.location.replace(webUrl);
         }, 1200);
-      } else if (isAndroid) {
-        if (playBtn) playBtn.style.display = 'flex';
-        if (subtitle) subtitle.innerHTML = 'Android detected — redirecting to Google Play Store for <strong>NioxPlay</strong> (other apps keep using Mobile Data).';
-        var playWebUrl = 'https://play.google.com/store/apps/details?id=com.nioxon.nioxplay&hl=en_IN';
-        var playIntentUrl = 'market://details?id=com.nioxon.nioxplay&hl=en_IN';
-        if (playBtn) {
-          playBtn.addEventListener('click', function () {
-            setTimeout(function () {
-              if (document.visibilityState === 'visible') {
-                window.location.href = playWebUrl;
-              }
-            }, 900);
-          });
-        }
-        setTimeout(function () {
-          window.location.href = playIntentUrl;
-          setTimeout(function () {
-            if (document.visibilityState === 'visible') {
-              window.location.href = playWebUrl;
+        return;
+      }
+
+      if (isAndroid && subtitle) {
+        subtitle.textContent = 'Install NioxPlay from Google Play (using Mobile Data) or download Offline APK directly from the bus server (0 Data).';
+      }
+
+      if (playBtn) {
+        playBtn.href = playWebUrl;
+      }
+
+      if (apkBtn) {
+        fetch('/nioxplay.apk', { method: 'HEAD', cache: 'no-store' })
+          .then(function (res) {
+            var len = parseInt(res.headers.get('content-length') || '0', 10);
+            if (res.ok && len > 102400) {
+              apkReady = true;
+              var mb = (len / (1024 * 1024)).toFixed(1);
+              if (apkSub) apkSub.textContent = 'Direct install from bus server (' + mb + ' MB)';
+            } else {
+              apkReady = false;
+              apkBtn.classList.add('btn-disabled');
+              if (apkTitle) apkTitle.textContent = 'Offline APK Not Uploaded Yet';
+              if (apkSub) apkSub.textContent = 'Use Google Play above or Watch in Browser';
             }
-          }, 1200);
-        }, 1200);
+          })
+          .catch(function () {
+            // Keep link clickable as fallback if HEAD probe is blocked
+            apkReady = true;
+            if (apkSub) apkSub.textContent = 'Direct install directly from bus server';
+          });
+
+        apkBtn.addEventListener('click', function (e) {
+          if (!apkReady) {
+            e.preventDefault();
+            return;
+          }
+          if (isAndroid && apkHelper) {
+            apkHelper.style.display = 'block';
+          }
+        });
       }
     })();
   </script>
@@ -353,8 +490,12 @@ server {
     location = /nioxplay.apk {
         alias /opt/nioxon/media/apk/nioxplay.apk;
         default_type application/vnd.android.package-archive;
-        add_header Content-Disposition 'attachment; filename="nioxplay.apk"';
-        add_header Cache-Control "no-cache, must-revalidate";
+        gzip off;
+        add_header Content-Disposition 'attachment; filename="nioxplay.apk"' always;
+        add_header Cache-Control "no-cache, must-revalidate" always;
+        add_header Accept-Ranges bytes always;
+        add_header Access-Control-Allow-Origin * always;
+        add_header X-Content-Type-Options nosniff always;
         sendfile on;
         tcp_nopush on;
     }
@@ -362,6 +503,9 @@ server {
     location /apk/ {
         alias /opt/nioxon/media/apk/;
         default_type application/vnd.android.package-archive;
+        gzip off;
+        add_header Accept-Ranges bytes always;
+        add_header X-Content-Type-Options nosniff always;
         autoindex off;
     }
 

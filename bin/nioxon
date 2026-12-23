@@ -650,7 +650,10 @@ deploy() {
   echo -e "\n▶ Step 2: Compiling Frontend updates..."
   bash "$PROVISION_DIR/14-niox-play.sh"
 
-  echo -e "\n▶ Step 3: Reloading services..."
+  echo -e "\n▶ Step 3: Updating Captive Portal & APK Gateway..."
+  bash "$PROVISION_DIR/12-redirect.sh"
+
+  echo -e "\n▶ Step 4: Reloading services..."
   chmod +x "$BASE_DIR/bin/nioxon-auto-sync" 2>/dev/null || true
   systemctl reload nginx 2>/dev/null || true
   supervisorctl restart ott-api-worker:* 2>/dev/null || true
@@ -1115,6 +1118,39 @@ sync_cloud_cmd() {
   fi
 }
 
+# ---------------- Offline APK Deployment Helper ----------------
+set_apk_cmd() {
+  local src="${1:-}"
+  local apk_dir="/opt/nioxon/media/apk"
+  local dst="${apk_dir}/nioxplay.apk"
+  mkdir -p "$apk_dir"
+
+  if [ -z "$src" ]; then
+    red "❌ Usage: sudo nioxon set-apk <local-file.apk | https://url-to.apk>"
+    exit 1
+  fi
+
+  if [[ "$src" =~ ^https?:// ]]; then
+    bold "🌐 Downloading NioxPlay APK from $src..."
+    if curl -fsSL --connect-timeout 15 --max-time 300 "$src" -o "${dst}.tmp" && [ -s "${dst}.tmp" ]; then
+      mv "${dst}.tmp" "$dst"
+    else
+      rm -f "${dst}.tmp"
+      red "❌ Failed to download non-empty APK from $src"
+      exit 1
+    fi
+  elif [ -s "$src" ]; then
+    cp "$src" "$dst"
+  else
+    red "❌ APK file not found or empty: $src"
+    exit 1
+  fi
+
+  chmod 644 "$dst"
+  chown www-data:www-data "$dst" 2>/dev/null || true
+  green "✔ Offline APK installed at $dst ($(du -h "$dst" | awk '{print $1}'))"
+}
+
 # ---------------- CLI Command Router ----------------
 ACTION="${1:-}"
 shift || true
@@ -1128,6 +1164,7 @@ case "$ACTION" in
   rollback)       rollback_cmd "$@" ;;
   retry)          retry_cmd "$@" ;;
   deploy|update)  deploy "$@" ;;
+  set-apk)        set_apk_cmd "$@" ;;
   link-bus)       link_bus "$@" ;;
   sync-cloud)     sync_cloud_cmd "$@" ;;
   doctor|verify)  doctor ;;
@@ -1150,6 +1187,7 @@ case "$ACTION" in
     echo ""
     echo "Operations & Maintenance Commands:"
     echo "  deploy | update                                       Fast production code update"
+    echo "  set-apk <file.apk|url>                                Install/update /nioxplay.apk on bus server"
     echo "  link-bus <KEY> [URL] [--videos-only|--images-only]    Link server to bus & sync cloud"
     echo "  sync-cloud [--videos-only|--images-only|--force]      Run ott:sync-cloud with selected filter"
     echo "  doctor | verify                                       Run diagnostic audits"

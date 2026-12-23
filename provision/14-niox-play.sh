@@ -214,9 +214,14 @@ server {
     location = /nioxplay.apk {
         alias /opt/nioxon/media/apk/nioxplay.apk;
         default_type application/vnd.android.package-archive;
-        add_header Content-Disposition 'attachment; filename="nioxplay.apk"';
-        add_header Cache-Control "no-cache, must-revalidate";
+        gzip off;
+        add_header Content-Disposition 'attachment; filename="nioxplay.apk"' always;
+        add_header Cache-Control "no-cache, must-revalidate" always;
+        add_header Accept-Ranges bytes always;
+        add_header Access-Control-Allow-Origin * always;
+        add_header X-Content-Type-Options nosniff always;
         sendfile on;
+        tcp_nopush on;
     }
 
     # SPA Fallback Routing
