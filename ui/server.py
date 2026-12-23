@@ -1173,9 +1173,8 @@ def run_rsync_with_progress(src: str, dst: str, key_path: Path, ssh_user: str, p
     if extra_args:
         cmd.extend(extra_args)
     if ssh_user != "root":
-        # Allow remote rsync to write root/www-data owned directories cleanly
-        sudo_wrapper = f"echo {shlex.quote(password)} | sudo -S -p '' rsync" if password else "sudo -n rsync"
-        cmd.extend(["--rsync-path", sudo_wrapper])
+        # Requires passwordless sudo for rsync so echo|sudo never steals rsync protocol stdin
+        cmd.extend(["--rsync-path", "sudo -n rsync"])
     cmd.extend([src, dst])
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -1380,7 +1379,11 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                 "if ! command -v rsync >/dev/null 2>&1; then "
                 "  export DEBIAN_FRONTEND=noninteractive; "
                 "  apt-get update -qq && apt-get install -y -q rsync; "
-                "fi",
+                "fi; "
+                "RSYNC_BIN=$(command -v rsync) && "
+                "mkdir -p /etc/sudoers.d /opt/nioxon && "
+                f"printf '%s ALL=(root) NOPASSWD: %s\\n' {shlex.quote(ssh_user)} \"$RSYNC_BIN\" > /etc/sudoers.d/99-nioxon-rsync && "
+                "chmod 440 /etc/sudoers.d/99-nioxon-rsync",
                 remote_nic,
             )
             rc, out = run_remote_ssh(target_ip, ssh_user, key_path, ensure_rsync_cmd, ssh_password, use_sudo=True, timeout_sec=180)
@@ -1601,6 +1604,7 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                 "  rm -f /tmp/nx_api_nginx.sh /tmp/nx_web_nginx.sh"
                 "' && "
                 "ln -sf /opt/nioxon/bin/nioxon /usr/local/bin/nioxon && chmod +x /opt/nioxon/bin/nioxon && "
+                "rm -f /etc/sudoers.d/99-nioxon-rsync && "
                 "systemctl restart php8.3-fpm nginx redis-server supervisor"
             )
             rc, out = run_remote_ssh(target_ip, ssh_user, key_path, finalize_cmd, ssh_password, use_sudo=True, timeout_sec=120)
