@@ -5,6 +5,10 @@
   let csrfToken = '';
   let pollTimer = null;
   let pendingModalAction = null;
+  let activeTab = 'setup';
+  let cloneStatusInFlight = false;
+  let peersInFlight = false;
+  let lastPeersRefreshAt = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -22,16 +26,25 @@
     hide($('global-toast'));
   }
 
-  async function apiGet(url) {
-    const res = await fetch(url, { credentials: 'same-origin' });
-    const data = await res.json();
-    if (!res.ok) {
-      if (res.status === 401) {
-        switchToLogin();
+  async function apiGet(url, timeoutMs = 10000) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tid = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        signal: controller ? controller.signal : undefined,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (res.status === 401) {
+          switchToLogin();
+        }
+        throw new Error(data.error || 'Request failed');
       }
-      throw new Error(data.error || 'Request failed');
+      return data;
+    } finally {
+      if (tid) clearTimeout(tid);
     }
-    return data;
   }
 
   async function apiPost(url, bodyObj) {
@@ -84,18 +97,30 @@
     loadQrPosterConfig();
     if (!pollTimer) {
       pollTimer = setInterval(() => {
-        refreshStatus();
-        refreshCloneStatus();
-        if (window.NioxSyncPanel) window.NioxSyncPanel.refresh();
+        if (activeTab === 'setup' || activeTab === 'installer') {
+          refreshStatus();
+        }
+        if (activeTab === 'cloner' || $('clone-status-pill')?.textContent?.startsWith('Cloning')) {
+          refreshCloneStatus();
+        }
+        if (activeTab === 'sync' && window.NioxSyncPanel) {
+          window.NioxSyncPanel.refresh();
+        }
       }, 2500);
     }
     window.onNioxSyncRunningChange = (running) => {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(() => {
-        refreshStatus();
-        refreshCloneStatus();
-        if (window.NioxSyncPanel) window.NioxSyncPanel.refresh();
-      }, running ? 900 : 2500);
+        if (activeTab === 'setup' || activeTab === 'installer') {
+          refreshStatus();
+        }
+        if (activeTab === 'cloner' || $('clone-status-pill')?.textContent?.startsWith('Cloning')) {
+          refreshCloneStatus();
+        }
+        if ((activeTab === 'sync' || running) && window.NioxSyncPanel) {
+          window.NioxSyncPanel.refresh();
+        }
+      }, running ? 1200 : 2500);
     };
   }
 
@@ -448,17 +473,22 @@
   }
 
   async function loadClonePeers() {
-    if (!csrfToken) return;
+    if (!csrfToken || peersInFlight) return;
+    peersInFlight = true;
     try {
       const res = await apiGet('/api/clone/peers');
+      lastPeersRefreshAt = Date.now();
       renderClonePeers(res.peers || []);
     } catch {
       // Ignore transient errors
+    } finally {
+      peersInFlight = false;
     }
   }
 
   async function refreshCloneStatus() {
-    if (!csrfToken) return;
+    if (!csrfToken || cloneStatusInFlight) return;
+    cloneStatusInFlight = true;
     try {
       const data = await apiGet('/api/clone/status');
       renderMasterInfo(data.master);
@@ -477,7 +507,9 @@
       if (c.running) {
         pill.className = 'pill pill-running';
         pill.textContent = `Cloning ${pct}%`;
-        loadClonePeers();
+        if (Date.now() - lastPeersRefreshAt > 10000) {
+          loadClonePeers();
+        }
       } else if (c.exit_code === 0) {
         pill.className = 'pill pill-ok';
         pill.textContent = 'Completed';
@@ -499,6 +531,8 @@
       $('clone-log-viewer').textContent = c.log || 'No active clone logs yet.';
     } catch {
       // Handled by apiGet on 401
+    } finally {
+      cloneStatusInFlight = false;
     }
   }
 
@@ -551,6 +585,7 @@
   }
 
   function openTab(tabName) {
+    activeTab = tabName;
     closeMoreDrawer();
     document.querySelectorAll('.tab').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tabName);
@@ -570,6 +605,8 @@
     });
     if (tabName === 'qr') {
       renderQrPosterPreview();
+    } else if (tabName === 'cloner') {
+      refreshCloneStatus();
     } else if (tabName === 'sync' && window.NioxSyncPanel) {
       window.NioxSyncPanel.refresh();
     } else if (tabName === 'library' && window.NioxLibraryPanel) {

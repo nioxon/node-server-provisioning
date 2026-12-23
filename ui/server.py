@@ -117,6 +117,12 @@ AUTO_SYNC_CRON_FILE = Path("/etc/cron.d/nioxon-auto-sync")
 AUTO_SYNC_BIN = BASE_DIR / "bin" / "nioxon-auto-sync"
 
 state_lock = threading.Lock()
+master_info_lock = threading.Lock()
+master_info_cache = {
+    "data": None,
+    "updated_at": 0.0,
+    "refreshing": False,
+}
 sessions = {}  # sid -> {"csrf": str, "expires": float}
 login_failures = {}  # client_ip -> {"count": int, "locked_until": float}
 job_state = {
@@ -764,7 +770,7 @@ def parse_ott_env_keys() -> dict:
     return vals
 
 
-def get_master_info() -> dict:
+def _compute_master_info_uncached() -> dict:
     env_map = parse_runtime_env()
     ott_env = parse_ott_env_keys()
     device_id = ott_env.get("NIOXADS_DEVICE_ID", "").strip()
@@ -787,7 +793,7 @@ def get_master_info() -> dict:
             )
             rc, out, _ = run_cmd(
                 ["mysql", "-unioxplay", f"-p{db_pass}", "-h", "127.0.0.1", "-N", "-B", "nioxplay", "-e", sql],
-                timeout=5,
+                timeout=3,
             )
             if rc == 0:
                 for line in out.splitlines():
@@ -812,6 +818,66 @@ def get_master_info() -> dict:
     }
 
 
+def _trigger_master_info_refresh() -> None:
+    def _runner():
+        try:
+            fresh = _compute_master_info_uncached()
+            with master_info_lock:
+                master_info_cache["data"] = fresh
+                master_info_cache["updated_at"] = time.time()
+        finally:
+            with master_info_lock:
+                master_info_cache["refreshing"] = False
+
+    with master_info_lock:
+        if master_info_cache["refreshing"]:
+            return
+        master_info_cache["refreshing"] = True
+    threading.Thread(target=_runner, daemon=True).start()
+
+
+def get_master_info() -> dict:
+    """Return master node info using a non-blocking 20s TTL cache so status polls never stall on du/mysql."""
+    now = time.time()
+    with master_info_lock:
+        cached = master_info_cache["data"]
+        age = now - master_info_cache["updated_at"]
+
+    if cached is not None and age >= 20.0:
+        _trigger_master_info_refresh()
+    elif cached is None:
+        _trigger_master_info_refresh()
+
+    env_map = parse_runtime_env()
+    ott_env = parse_ott_env_keys()
+    device_id = ott_env.get("NIOXADS_DEVICE_ID", "").strip()
+    bus_id = ott_env.get("BUS_ID", "").strip()
+
+    if cached is not None:
+        out = dict(cached)
+        out["lan_ip"] = env_map.get("LAN_IP", "192.168.1.2")
+        out["lan_iface"] = env_map.get("LAN_IFACE", "")
+        out["site_domain"] = env_map.get("SITE_DOMAIN", "nioxplay.lan")
+        out["is_unlinked"] = not bool(device_id or bus_id)
+        out["device_id"] = device_id
+        out["bus_id"] = bus_id
+        return out
+
+    return {
+        "lan_ip": env_map.get("LAN_IP", "192.168.1.2"),
+        "lan_iface": env_map.get("LAN_IFACE", ""),
+        "site_domain": env_map.get("SITE_DOMAIN", "nioxplay.lan"),
+        "is_unlinked": not bool(device_id or bus_id),
+        "device_id": device_id,
+        "bus_id": bus_id,
+        "media_bytes": 0,
+        "media_human": "Scanning...",
+        "catalog_counts": {},
+        "api_ready": (OTT_API_DIR / "artisan").is_file(),
+        "frontend_ready": (FRONTEND_DIR / "dist" / "index.html").is_file(),
+    }
+
+
 def clear_master_bus_identity() -> tuple:
     env_file = OTT_API_DIR / ".env"
     if env_file.is_file():
@@ -830,6 +896,9 @@ def clear_master_bus_identity() -> tuple:
 
     if (OTT_API_DIR / "artisan").is_file():
         run_cmd(["php", str(OTT_API_DIR / "artisan"), "config:clear"], timeout=10)
+    with master_info_lock:
+        master_info_cache["updated_at"] = 0.0
+    _trigger_master_info_refresh()
     return True, "Master bus linking cleared. Server is now an Unassigned Golden Master."
 
 

@@ -1,0 +1,147 @@
+Ran verify how Setup UI starts and runs on port 9090
+
+Here is the complete, end-to-end playbook to take a **brand-new PC with no OS** and turn it into an exact working clone of your **Master Server** using your **TP-Link Archer Wi-Fi Router** and Ethernet cables.
+
+---
+
+### Phase 0: What You Need on Your Desk
+1. **Master Server** (already provisioned at `192.168.1.2` with your synced movies, series, masala, ads, and APK)
+2. **TP-Link Archer Wi-Fi Router** + power adapter
+3. **2 Ethernet (RJ45 Cat5e/Cat6) cables** (one for Master → Archer `LAN 1`, one for New Server → Archer `LAN 2`)
+4. **1 Bootable Ubuntu Server 24.04 LTS USB Pendrive** *(to install base Ubuntu on blank PCs)*
+5. **Your MacBook** (on Wi-Fi)
+6. **Monitor + Keyboard** (only needed for 5 minutes on the new blank PC during Ubuntu USB install)
+
+---
+
+### Phase 1: Configure TP-Link Archer Router (One-Time Setup)
+Turn the Archer into a clean Gigabit/LAN switch + Wi-Fi bridge so it does **not** fight with Master's DHCP (`192.168.1.2`).
+
+1. Power ON the TP-Link Archer (keep **Master and New Server unplugged** for now).
+2. Connect your MacBook to the Archer's Wi-Fi (`TP-Link_XXXX`).
+3. Open `http://tplinkwifi.net` (or `http://192.168.0.1` / `http://192.168.1.1`) in Chrome/Safari and log in.
+4. **Disable DHCP Server *(Mandatory)*:**
+   - Go to **Advanced → Network → DHCP Server**
+   - Uncheck **Enable DHCP Server** → click **Save**
+5. **Set Archer LAN IP *(Recommended)*:**
+   - Go to **Advanced → Network → LAN**
+   - Set **IP Address**: `192.168.1.254`
+   - Set **Subnet Mask**: `255.255.255.0`
+   - Click **Save** (Archer will reboot for ~30 seconds).
+6. Keep the Archer's **`WAN / Internet` port empty**. Only use **LAN ports 1–4**.
+
+---
+
+### Phase 2: Prepare Master Golden Server (One-Time Before Cloning Batch)
+Connect to your Master Server (via its terminal or SSH) and make sure it has your latest fixes, APK, and synced cloud media ready:
+
+1. **Pull latest code & deploy:**
+   ```bash
+   sudo nioxon deploy
+   ```
+2. **Ensure the Offline Android APK is installed** (`/opt/nioxon/media/apk/nioxplay.apk`):
+   ```bash
+   ls -lh /opt/nioxon/media/apk/nioxplay.apk
+   # If missing or 0 bytes:
+   sudo nioxon set-apk ~/nioxplay.apk
+   ```
+3. **Verify synced cloud media is complete** (0 pending downloads):
+   ```bash
+   sudo php /var/www/nioxplay/api/artisan ott:library status
+   ```
+4. **Ensure Setup UI is running on port `9090`:**
+   ```bash
+   sudo systemctl status nioxon-ui --no-pager
+   # If not active:
+   sudo nioxon ui --lan
+   ```
+5. **Plug Master Server's LAN port (`eno1`) into Archer `LAN 1`.**
+
+---
+
+### Phase 3: Install Minimal Ubuntu Server on New Blank PC (USB)
+1. **Create Bootable USB (one-time on your MacBook):**
+   - Download **Ubuntu Server 24.04 LTS (AMD64)** ISO from ubuntu.com.
+   - Flash it onto an 8GB+ USB pendrive using **Balena Etcher**.
+2. **Boot New PC from USB:**
+   - Plug Monitor, Keyboard, and the Ubuntu USB into the New PC.
+   - Power ON and press **F12 / F11 / F8 / Del** (depending on motherboard) to open Boot Menu → select USB drive.
+3. **Ubuntu Installer Choices:**
+   - **Language / Keyboard:** English → Done.
+   - **Install Type:** Ubuntu Server (minimal is fine).
+   - **Network:** Leave Ethernet (`enp...` / `eno1`) on **DHCPv4** (plugging Ethernet in later will auto-assign an IP from Master).
+     - *(Important note on internet: If this New PC is a brand-new install without `nginx`, `php8.3-fpm`, `mysql-server`, `redis-server`, `dnsmasq`, `supervisor`, and `ffmpeg`, the cloner will install those base packages automatically during Clone Step 2 — so give this New PC temporary internet during Phase 5 via USB tethering or built-in Wi-Fi, **or** pre-install those packages once on a template SSD.)*
+   - **Storage:** Use entire disk (standard ext4).
+   - **Profile Setup:**
+     - Your name: `NioxPlay`
+     - Server name: `nioxplay-bus`
+     - Pick a username: **`nioxplay`** *(recommended so it matches defaults)*
+     - Password: set your admin password (note it down).
+   - **SSH Setup:** **`[x]` Check "Install OpenSSH server"** *(Mandatory!)*.
+   - **Featured Server Snaps:** Leave everything unchecked → Done.
+4. Wait ~3–5 minutes for installation → **Reboot Now** → remove USB stick → wait for login prompt.
+
+---
+
+### Phase 4: Connect All Cables on Your Workbench
+Now wire everything together (Archer `WAN` stays empty):
+
+1. **Master Server LAN port** ──► **Archer `LAN 1`**
+2. **New Server LAN port** ──► **Archer `LAN 2`**
+3. **MacBook Wi-Fi** ──► Connect to **Archer Wi-Fi**
+   - Wait 10–15 seconds. Because Archer DHCP is OFF, Master's `dnsmasq` automatically assigns your MacBook and the New Server `192.168.1.x` IPs.
+   - *(Tip: Unplug monitor & keyboard from the New Server once Ubuntu finishes booting — you won't need them anymore.)*
+
+---
+
+### Phase 5: Clone Master → New Server Over LAN
+On your **MacBook**:
+1. Open Chrome/Safari to: **`http://192.168.1.2:9090`**
+2. Enter Setup PIN: **`NioxPlay@1605@Setup`**
+3. Click **LAN Cloner** tab ([ui/index.html](file:///Users/nitishkumarmishra/laravel/server-provistion/ui/index.html#L530-L625)):
+   - Under **Master Golden Server Readiness**, if **Clear Bus Linking** isn't green/unlinked yet, click **Clear Bus Linking** so cloned servers stay **Unassigned Stock**.
+   - Check **Offline Media Ready** shows your synced GB/MB size and **Catalog Tables** shows movie/series/episode counts.
+4. Click **Scan LAN Peers**:
+   - Wait 1–2 seconds. You will see the New Server listed with a `192.168.1.x` IP and status **`Ready for Clone (SSH Open)`**.
+   - Click its row/action button to auto-fill the form below.
+5. In **Clone Master → Secondary Server**:
+   - **Secondary Server IP**: `192.168.1.xxx` (from scan)
+   - **SSH Username**: `nioxplay`
+   - **SSH / Sudo Password**: password you created during Ubuntu install
+   - Keep all 4 checkboxes **CHECKED**:
+     - `[x]` Sync OTT API, Vue Frontend & Nginx/Services
+     - `[x]` Stream All Offline Media Files over Gigabit LAN *(copies movies, series, masala, ads, and `nioxplay.apk`)*
+     - `[x]` Clone Catalog Database *(Unassigned Stock — no Bus ID)*
+     - `[x]` Switch Secondary LAN IP to `192.168.1.2` after completion
+6. Click **Start Cloning Over LAN**.
+   - Watch the live 6-step progress log:
+     - `1/6 Preflight & SSH Auth`
+     - `2/6 Syncing Provisioner & Base Stack` *(if fresh Ubuntu, installs missing packages; already-installed PCs skip straight through)*
+     - `3/6 Syncing OTT API & Frontend Bundle`
+     - `4/6 Streaming Offline Media Over LAN` *(streams all cloud-synced videos, HLS, ads, and APK over Ethernet)*
+     - `5/6 Cloning Catalog DB & Resetting Bus Identity` *(imports movies, series, episodes, ads, `media_sync_tasks`, with bus IDs cleared)*
+     - `6/6 Finalizing Nginx, Captive DNS & LAN Identity`
+7. Wait until status says **`100% — Completed (Ready for Bus Linking)`**.
+
+---
+
+### Phase 6: Unplug Immediately & Verify
+1. **Unplug the New Server's cable from Archer `LAN 2` RIGHT AWAY.**
+   - *Critical:* That server has now switched its LAN IP to `192.168.1.2` + started its own DHCP server. Keeping it plugged into Archer `LAN 2` will collide with the Master Server at `192.168.1.2`.
+2. **Optional Quick Test Before Putting It in a Bus:**
+   - Plug the cloned server's single LAN port into your **TP-Link EAP225 PoE Injector (`LAN` port)**.
+   - Connect your phone/MacBook to the EAP Wi-Fi:
+     - Open `http://192.168.1.2` / `http://nioxplay.lan` → verify movies/series/posters load instantly with 0 data.
+     - Test Captive Portal APK download: `http://192.168.1.2/nioxplay.apk` → verify 26 MB APK downloads.
+     - Run health check via SSH (clear old host key first if switching servers):
+       ```bash
+       ssh-keygen -R 192.168.1.2
+       ssh nioxplay@192.168.1.2
+       sudo nioxon doctor
+       ```
+3. **Repeat Phases 3–6** for your next blank server (just plug the next server into **Archer `LAN 2`**, click **Scan LAN Peers**, and clone).
+4. **Later, Inside the Bus (Final Step):**
+   - Give the server temporary internet (Wi-Fi/SIM dongle) and run once to bind it to that specific bus & start ad telemetry:
+     ```bash
+     sudo nioxon link-bus <BUS_LINK_KEY>
+     ```
