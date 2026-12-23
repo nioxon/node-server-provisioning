@@ -116,7 +116,7 @@ AUTO_SYNC_LOG_FILE = CONFIG_DIR / "auto_sync.log"
 AUTO_SYNC_CRON_FILE = Path("/etc/cron.d/nioxon-auto-sync")
 AUTO_SYNC_BIN = BASE_DIR / "bin" / "nioxon-auto-sync"
 
-state_lock = threading.Lock()
+state_lock = threading.RLock()
 master_info_lock = threading.Lock()
 master_info_cache = {
     "data": None,
@@ -1198,8 +1198,16 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
         if job_state["running"]:
             return False, "Another provisioning task is running on Master."
 
-        peers = discover_lan_peers()
-        matched = next((p for p in peers if p["ip"] == target_ip), None)
+    # Discover peer metadata without holding state_lock (avoids blocking HTTP polls or lock re-entry)
+    peers = discover_lan_peers()
+    matched = next((p for p in peers if p["ip"] == target_ip), None)
+
+    with state_lock:
+        if clone_state["running"]:
+            return False, "A server clone job is already running."
+        if job_state["running"]:
+            return False, "Another provisioning task is running on Master."
+
         clone_state.update({
             "running": True,
             "target_ip": target_ip,
