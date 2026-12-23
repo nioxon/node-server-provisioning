@@ -1208,6 +1208,78 @@ def run_rsync_with_progress(src: str, dst: str, key_path: Path, ssh_user: str, p
     return rc, "\n".join(tail_lines)
 
 
+def get_master_wan_iface(lan_iface: str) -> str:
+    rc, out, _ = run_cmd(["ip", "-4", "route", "show", "default"], timeout=3)
+    if rc == 0 and out.strip():
+        for line in out.splitlines():
+            parts = line.split()
+            if "dev" in parts:
+                idx = parts.index("dev")
+                if idx + 1 < len(parts):
+                    dev = parts[idx + 1].strip()
+                    if dev and dev != lan_iface and dev != "lo" and IFACE_RE.match(dev):
+                        return dev
+    return ""
+
+
+def enable_temp_clone_nat(target_ip: str, wan_iface: str) -> dict:
+    """Temporarily share Master WAN internet ONLY with target_ip during Step 2 package install."""
+    state = {"active": False, "prev_forward": "0", "target_ip": target_ip, "wan_iface": wan_iface}
+    if not wan_iface:
+        return state
+    _, prev_fwd, _ = run_cmd(["sysctl", "-n", "net.ipv4.ip_forward"], timeout=3)
+    state["prev_forward"] = prev_fwd.strip() or "0"
+    run_cmd(["sysctl", "-w", "net.ipv4.ip_forward=1"], timeout=3)
+    rules = [
+        ["iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-s", f"{target_ip}/32", "-o", wan_iface, "-j", "MASQUERADE"],
+        ["iptables", "-I", "FORWARD", "1", "-s", f"{target_ip}/32", "-o", wan_iface, "-j", "ACCEPT"],
+        ["iptables", "-I", "FORWARD", "1", "-d", f"{target_ip}/32", "-i", wan_iface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+    ]
+    for rule in rules:
+        run_cmd(rule, timeout=3)
+    state["active"] = True
+    return state
+
+
+def disable_temp_clone_nat(nat_state: dict) -> None:
+    if not nat_state or not nat_state.get("active"):
+        return
+    target_ip = nat_state["target_ip"]
+    wan_iface = nat_state["wan_iface"]
+    rules = [
+        ["iptables", "-t", "nat", "-D", "POSTROUTING", "-s", f"{target_ip}/32", "-o", wan_iface, "-j", "MASQUERADE"],
+        ["iptables", "-D", "FORWARD", "-s", f"{target_ip}/32", "-o", wan_iface, "-j", "ACCEPT"],
+        ["iptables", "-D", "FORWARD", "-d", f"{target_ip}/32", "-i", wan_iface, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+    ]
+    for rule in rules:
+        run_cmd(rule, timeout=3)
+    prev_fwd = nat_state.get("prev_forward", "0")
+    run_cmd(["sysctl", "-w", f"net.ipv4.ip_forward={prev_fwd}"], timeout=3)
+    nat_state["active"] = False
+
+
+def wrap_apt_with_public_dns(script_body: str, remote_nic: str) -> str:
+    """Bypass Master 192.168.1.2 captive DNS/default-route during Secondary apt-get calls."""
+    q_nic = shlex.quote(remote_nic)
+    q_dev = shlex.quote(f"dev {remote_nic}")
+    return (
+        f"if ip -4 route show default | grep -vqF {q_dev}; then "
+        f"  ip route del default dev {q_nic} 2>/dev/null || true; "
+        "fi; "
+        "RESTORE_DNS() { "
+        "  if [ -L /tmp/nioxon_resolv.bak ] || [ -f /tmp/nioxon_resolv.bak ]; then "
+        "    rm -f /etc/resolv.conf; mv -f /tmp/nioxon_resolv.bak /etc/resolv.conf; "
+        "  fi; "
+        "}; "
+        "trap RESTORE_DNS EXIT; "
+        "if [ -L /etc/resolv.conf ] || [ -f /etc/resolv.conf ]; then "
+        "  mv -f /etc/resolv.conf /tmp/nioxon_resolv.bak; "
+        "fi; "
+        "printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' > /etc/resolv.conf; "
+        + script_body
+    )
+
+
 def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: dict) -> tuple:
     with state_lock:
         if clone_state["running"]:
@@ -1243,6 +1315,7 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
     def worker():
         rc_final = 1
         err_msg = ""
+        nat_state = None
         master_info = get_master_info()
         env_map = parse_runtime_env()
         target_mac = clone_state["target_mac"]
@@ -1296,18 +1369,24 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                     remote_nic = ln.split("=", 1)[1].strip()
             append_clone_log(f"✔ Remote NIC detected: {remote_nic}", ssh_password)
 
-            # 2. Ensure rsync exists on secondary, then push /opt/nioxon provisioner & base stack
+            # 2. Ensure rsync exists on secondary, bypassing Master captive DNS (and sharing Master WAN temporarily if available)
             update_clone_progress("2/6 Syncing Provisioner & Base Stack", 12, "")
-            ensure_rsync_cmd = (
+            wan_iface = get_master_wan_iface(env_map.get("LAN_IFACE", ""))
+            if wan_iface:
+                nat_state = enable_temp_clone_nat(target_ip, wan_iface)
+                append_clone_log(f"🌐 Temporarily routing Secondary package installs via Master WAN ({wan_iface}).", ssh_password)
+
+            ensure_rsync_cmd = wrap_apt_with_public_dns(
                 "if ! command -v rsync >/dev/null 2>&1; then "
                 "  export DEBIAN_FRONTEND=noninteractive; "
                 "  apt-get update -qq && apt-get install -y -q rsync; "
-                "fi"
+                "fi",
+                remote_nic,
             )
             rc, out = run_remote_ssh(target_ip, ssh_user, key_path, ensure_rsync_cmd, ssh_password, use_sudo=True, timeout_sec=180)
             if rc != 0:
                 append_clone_log(out[-1000:], ssh_password)
-                raise RuntimeError("Secondary server is missing 'rsync' and auto-install failed. Connect Secondary to internet or run on it: sudo apt-get update && sudo apt-get install -y rsync")
+                raise RuntimeError("Secondary server is missing 'rsync' and auto-install failed. Ensure Master or Secondary has working internet (not captive DNS).")
             append_clone_log("✔ Verified rsync on secondary server.", ssh_password)
 
             update_clone_progress("2/6 Syncing Provisioner & Base Stack", 15, "")
@@ -1347,8 +1426,8 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                 raise RuntimeError(f"Failed preparing secondary /opt/nioxon config: {out}")
 
             if options.get("sync_app", True):
-                # Install missing OS services on secondary if fresh Ubuntu
-                pkg_check_cmd = (
+                # Install missing OS services on secondary if fresh Ubuntu (with public DNS bypass)
+                pkg_check_cmd = wrap_apt_with_public_dns(
                     "missing=''; "
                     "for p in nginx php8.3-fpm mysql-server redis-server dnsmasq supervisor ffmpeg; do "
                     "  dpkg -s $p >/dev/null 2>&1 || missing=\"$missing $p\"; "
@@ -1362,12 +1441,16 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                     "  echo 'Base stack packages already installed.'; "
                     "  bash /opt/nioxon/provision/03b-local-cdn.sh; "
                     "  bash /opt/nioxon/provision/09-ssl.sh; "
-                    "fi"
+                    "fi",
+                    remote_nic,
                 )
                 rc, out = run_remote_ssh(target_ip, ssh_user, key_path, pkg_check_cmd, ssh_password, use_sudo=True, timeout_sec=1200)
+                disable_temp_clone_nat(nat_state)
                 append_clone_log(out[-2000:], ssh_password)
                 if rc != 0:
                     raise RuntimeError("Base stack installation failed on secondary (if offline Ubuntu, pre-install base packages or connect Wi-Fi).")
+            else:
+                disable_temp_clone_nat(nat_state)
 
                 # 3. Sync OTT API (with vendor/) & Vue Frontend (with dist/)
                 update_clone_progress("3/6 Syncing OTT API & Frontend Bundle", 30, "")
@@ -1543,6 +1626,7 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
             append_clone_log(f"❌ ERROR: {err_msg}", ssh_password)
             update_clone_progress("Failed", None, "")
         finally:
+            disable_temp_clone_nat(nat_state)
             if dump_path.is_file():
                 try:
                     dump_path.unlink()
