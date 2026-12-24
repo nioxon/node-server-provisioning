@@ -8,7 +8,9 @@ RUNTIME_ENV="/opt/nioxon/config/runtime.env"
 echo "🔒 Configuring SSH access, Fail2ban, and UFW firewall..."
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get install -y -q ufw openssh-server fail2ban
+if ! command -v ufw >/dev/null 2>&1 || ! command -v sshd >/dev/null 2>&1 || ! command -v fail2ban-client >/dev/null 2>&1; then
+  apt-get install -y -q ufw openssh-server fail2ban
+fi
 
 # 1. Configure SSH safely
 mkdir -p /etc/ssh/sshd_config.d

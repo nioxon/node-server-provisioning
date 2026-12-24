@@ -1355,7 +1355,9 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
             # Inspect remote NIC & packages
             probe_script = (
                 "ACTUAL_NIC=$(ip -o link show | awk -F': ' '$2 !~ /^(lo|wl|docker|br-|veth)/ {print $2; exit}'); "
+                "WIFI_NIC=$(ip -o link show | awk -F': ' '$2 ~ /^wl/ {print $2; exit}'); "
                 "echo NIC=$ACTUAL_NIC; "
+                "echo WIFI_NIC=$WIFI_NIC; "
                 "hostname; "
                 "df -BG --output=avail / | tail -n1"
             )
@@ -1363,10 +1365,13 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
             if rc != 0:
                 raise RuntimeError(f"Remote probe failed: {probe_out}")
             remote_nic = env_map.get("LAN_IFACE", "eth0")
+            remote_wifi_nic = ""
             for ln in probe_out.splitlines():
                 if ln.startswith("NIC=") and ln.split("=", 1)[1].strip():
                     remote_nic = ln.split("=", 1)[1].strip()
-            append_clone_log(f"✔ Remote NIC detected: {remote_nic}", ssh_password)
+                elif ln.startswith("WIFI_NIC=") and ln.split("=", 1)[1].strip():
+                    remote_wifi_nic = ln.split("=", 1)[1].strip()
+            append_clone_log(f"✔ Remote NIC detected: {remote_nic}" + (f" (Wi-Fi: {remote_wifi_nic})" if remote_wifi_nic else ""), ssh_password)
 
             # 2. Ensure rsync exists on secondary, bypassing Master captive DNS (and sharing Master WAN temporarily if available)
             update_clone_progress("2/6 Syncing Provisioner & Base Stack", 12, "")
@@ -1409,7 +1414,7 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                 "LAN_IFACE": remote_nic,
                 "LAN_IP": env_map.get("LAN_IP", "192.168.1.2"),
                 "LAN_NETMASK": env_map.get("LAN_NETMASK", "24"),
-                "WIFI_IFACE": env_map.get("WIFI_IFACE", ""),
+                "WIFI_IFACE": remote_wifi_nic,
                 "WIFI_SSID": env_map.get("WIFI_SSID", ""),
                 "WIFI_PASSWORD": env_map.get("WIFI_PASSWORD", ""),
                 "ENABLE_DHCP": env_map.get("ENABLE_DHCP", "true"),
