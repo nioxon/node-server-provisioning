@@ -1440,6 +1440,7 @@ def start_clone_job(target_ip: str, ssh_user: str, ssh_password: str, options: d
                     "  for s in 00-system 02-network-manager 03-nginx 03b-local-cdn 04-php 05-mysql 06-node 07-redis 08-supervisor 09-ssl; do "
                     "    bash /opt/nioxon/provision/${s}.sh || exit 1; "
                     "  done; "
+                    "  command -v dnsmasq >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -q dnsmasq; "
                     "else "
                     "  echo 'Base stack packages already installed.'; "
                     "  bash /opt/nioxon/provision/03b-local-cdn.sh; "
